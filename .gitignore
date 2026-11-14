@@ -1,0 +1,7 @@
+node_modules/
+lib/
+*.tsbuildinfo
+*.tgz
+
+# 本地改动备份
+*.bak-*

@@ -1,0 +1,24 @@
+{
+  "name": "@dsh-external/dsh-tool-toggle",
+  "version": "0.1.0",
+  "description": "会话内工具开关：默认只放行核心工具，其余工具按会话按需打开，直接砍掉每轮请求的 schema token",
+  "private": true,
+  "type": "module",
+  "main": "./lib/index.js",
+  "files": [
+    "lib"
+  ],
+  "license": "BSD-3-Clause",
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": ">=0.0.1-rc <2",
+    "@deepseek-ai/schemastery": "^3.18.2",
+    "cordis": ">=4.0.0-rc <5"
+  },
+  "scripts": {
+    "build": "bash scripts/build.sh"
+  },
+  "exports": {
+    ".": "./lib/index.js",
+    "./package.json": "./package.json"
+  }
+}
