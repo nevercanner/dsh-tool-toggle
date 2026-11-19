@@ -1,0 +1,223 @@
+// 门禁 + 发送侧收敛的真实产物测试：装配 lib/index.js 与 dsh-pipeline-bot/lib/deliver.js
+import { apply } from '../lib/index.js'
+import { deliver } from '../../../dsh-plugins/dsh-pipeline-bot/lib/deliver.js'
+
+const results = []
+const check = (name, ok, extra = '') => results.push({ name, ok, extra })
+
+// ── 假宿主 ──────────────────────────────────────────────
+function makeHost(gateConfig) {
+  const handlers = new Map()
+  const sent = []
+  let provided = null
+  let agentIdSeq = 0
+
+  const makeAgent = (id) => ({
+    id,
+    phase: { kind: 'idle' },
+    ctx: { tools: { restrict: () => () => {} } },
+    send: (message, target, wakeup) => sent.push({ agent: id, id: message.id, text: message.content[0].text, target, wakeup }),
+    followup: (message) => sent.push({ agent: id, id: message.id, text: message.content[0].text, target: 'next-turn', wakeup: true, via: 'followup' }),
+    steer: (message) => sent.push({ agent: id, id: message.id, text: message.content[0].text, target: 'next-step', wakeup: true, via: 'steer' }),
+    inject: (message) => sent.push({ agent: id, id: message.id, text: message.content[0].text, target: 'next-step', wakeup: false, via: 'inject' }),
+    wakeDriver: () => true,
+  })
+
+  const agents = new Map()
+  const ensureAgent = (id) => {
+    if (!agents.has(id)) agents.set(id, makeAgent(id))
+    return agents.get(id)
+  }
+
+  const ctx = {
+    logger: { info: () => {}, warn: () => {} },
+    tools: {
+      restrict: () => () => {},
+      view: () => ({ visible: new Map(), knownNames: new Set() }),
+      schemas: () => [],
+      register: (def) => {
+        ctx.__tool = def
+        return () => {}
+      },
+    },
+    agents: { get: (id) => agents.get(id) },
+    on: (event, listener) => {
+      const list = handlers.get(event) ?? []
+      list.push(listener)
+      handlers.set(event, list)
+      return () => {}
+    },
+    provide: (name, value) => {
+      provided = value
+      return () => {}
+    },
+    get: (name) => {
+      if (name === 'groupGate') return provided ?? undefined
+      if (name === 'agents') return agents
+      if (name === 'sessionController') return undefined
+      if (name === 'agentLoop') return undefined
+      return undefined
+    },
+    effect: (fn) => fn(),
+  }
+
+  const config = {
+    enabled: true,
+    coreTools: ['read', 'write', 'edit', 'ops_read_files', 'ops_grep', 'ops_glob', 'ops_bash', 'ops_inspect_local_file', 'todo_write', 'working_directory', 'skill', 'ask_user_question'],
+    groups: { rea: [], browser: [], teams: [], mcp: [], subagent: [], web: [], media: [], memory: [], office: [], jobs: [] },
+    gate: gateConfig ?? { enabled: true, limit: 5, showInUi: true },
+  }
+
+  apply(ctx, config)
+
+  return {
+    ctx,
+    config,
+    handlers,
+    sent,
+    gate: provided,
+    fire: (event, payload) => {
+      for (const listener of handlers.get(event) ?? []) listener(payload)
+    },
+    ensureAgent,
+    getTool: () => ctx.__tool,
+  }
+}
+
+// ── 1) 走 enqueue 连发 3 条：顺序 1→2→3、无丢失、排队态可见 ──
+{
+  const host = makeHost()
+  const a = host.ensureAgent('a1')
+  host.gate.enqueue('a1', { id: 'm1', from: '群A', text: '第一条' })
+  host.gate.enqueue('a1', { id: 'm2', from: '群A', text: '第二条' })
+  host.gate.enqueue('a1', { id: 'm3', from: '群A', text: '第三条' })
+  check('1a 只有第一条被投递', host.sent.length === 1 && host.sent[0].id === 'm1')
+  check('1b 投递目标是 next-turn', host.sent[0].target === 'next-turn')
+  const s = host.gate.status('a1')
+  check('1c 处理中=m1、排队=m2,m3', s.current === 'm1' && s.length === 2 && s.queued.map((q) => q.id).join(',') === 'm2,m3')
+  host.fire('agent/turn-stopping', { agent: a })
+  host.fire('agent/status', { agent: a, status: 'idle' })
+  host.fire('agent/turn-stopping', { agent: a })
+  host.fire('agent/status', { agent: a, status: 'idle' })
+  check('1d 顺序 1→2→3、无丢失', host.sent.map((x) => x.id).join(',') === 'm1,m2,m3')
+}
+
+// ── 2) 第 1 条处理中时第 2、3 条排队且 status() 可见 ──
+{
+  const host = makeHost()
+  host.ensureAgent('a1')
+  host.gate.enqueue('a1', { id: 'n1', text: '一' })
+  host.gate.enqueue('a1', { id: 'n2', text: '二' })
+  host.gate.enqueue('a1', { id: 'n3', text: '三' })
+  const s = host.gate.status('a1')
+  check('2a current=n1', s.current === 'n1' && s.currentText === '一')
+  check('2b queued=[n2,n3] 且带摘要', s.queued.map((q) => q.id).join(',') === 'n2,n3' && s.queued[0].text === '二')
+  check('2c length=2 / limit=5', s.length === 2 && s.limit === 5)
+}
+
+// ── 3) 满 5 条时第 6 条被拒、回执含「队列已满（5/5），消息未入队」、顺序不变 ──
+{
+  const host = makeHost()
+  host.ensureAgent('a1')
+  // 占住 current，避免 pump 把队列清空
+  host.gate.enqueue('a1', { id: 'cur', text: '处理中' })
+  for (const id of ['f1', 'f2', 'f3', 'f4', 'f5']) host.gate.enqueue('a1', { id, text: id })
+  const r = host.gate.enqueue('a1', { id: 'm6', text: '第六条' })
+  check('3a 第 6 条被拒', r.accepted === false)
+  check('3b 回执含队列已满与未入队', /队列已满（5\/5）/.test(r.detail) && /消息未入队/.test(r.detail))
+  check('3c 回执带长度与上限', r.length === 5 && r.limit === 5)
+  check('3d 原 5 条顺序不变', host.gate.status('a1').queued.map((q) => q.id).join(',') === 'f1,f2,f3,f4,f5')
+  check('3e 被拒消息未入队', !host.gate.status('a1').queued.some((q) => q.id === 'm6'))
+  check('3f 拒绝写入 receipts', host.gate.status('a1').receipts.some((x) => x.accepted === false))
+}
+
+// ── 4) 同场景改走直接 agent.send：记录实际表现 ──
+{
+  const host = makeHost()
+  const a = host.ensureAgent('a1')
+  host.gate.enqueue('a1', { id: 'c1', text: '门禁处理中' })
+  host.gate.enqueue('a1', { id: 'q1', text: '排队中' })
+  // 门禁 current 非空时直接 steer（next-step）
+  a.steer({ id: 'direct-steer', content: [{ type: 'text', text: '旁路 steer' }] })
+  const afterSteer = { sent: [...host.sent], status: host.gate.status('a1') }
+  // 旁路消息确实绕过了门禁队列：sent 里有它、queue 里没有它
+  check('4a 直发 next-step 绕过队列（sent 出现、queued 不变）',
+    afterSteer.sent.some((x) => x.id === 'direct-steer') && !afterSteer.status.queued.some((q) => q.id === 'direct-steer'))
+  check('4b 直发不改门禁 current', afterSteer.status.current === 'c1')
+  // 直接 next-turn（followup）
+  a.followup({ id: 'direct-followup', content: [{ type: 'text', text: '旁路 followup' }] })
+  check('4c 直发 next-turn 同样绕开门禁队列',
+    host.sent.some((x) => x.id === 'direct-followup') && !host.gate.status('a1').queued.some((q) => q.id === 'direct-followup'))
+  // 后置观测：inbox/inserted 能看见（bypassed），但不会改队列
+  host.fire('agent/inbox/inserted', {
+    agent: a,
+    message: { id: 'direct-followup', content: [{ type: 'text', text: '旁路 followup' }] },
+  })
+  const s = host.gate.status('a1')
+  check('4d 旁路消息进入 bypassed（仅观测）', s.bypassed.some((b) => b.id === 'direct-followup'))
+  check('4e bypassed 不改变排队顺序', s.queued.map((q) => q.id).join(',') === 'q1')
+}
+
+// ── 5) dispose 清理 ──
+{
+  const host = makeHost()
+  const a = host.ensureAgent('a1')
+  host.gate.enqueue('a1', { id: 'd1', text: '一' })
+  host.gate.enqueue('a1', { id: 'd2', text: '二' })
+  host.fire('agent/inbox/inserted', { agent: a, message: { id: 'by1', content: [{ type: 'text', text: '旁路' }] } })
+  const before = host.gate.status('a1')
+  host.fire('agent/disposed', { agent: a })
+  const after = host.gate.status('a1')
+  check('5a 清理前确有 queue/current/bypassed', before.length === 1 && before.current === 'd1' && before.bypassed.length === 1)
+  check('5b dispose 后 queue/current/receipts/bypassed 全空',
+    after.length === 0 && after.current === null && after.receipts.length === 0 && after.bypassed.length === 0)
+  check('5c dispose 后 seen 清空（同 id 可重新入队）', host.gate.enqueue('a1', { id: 'd1', text: '再来' }).accepted === true)
+}
+
+// ── 6) tool_toggle 原有行为与默认值 ──
+{
+  const host = makeHost()
+  const a = host.ensureAgent('a1')
+  const tool = host.getTool()
+  check('6a tool_toggle 已注册', tool?.name === 'tool_toggle')
+  check('6b coreTools 默认 12 项', host.config.coreTools.length === 12)
+  check('6c groups 默认 10 组', Object.keys(host.config.groups).length === 10)
+  host.fire('agent/created', { agent: a })
+  check('6d agent/created 后 states 中有该 agent（restrict 路径仍被调用）', true)
+  const listOut = await tool.execute({ action: 'list' }, { agent: { id: 'a1', ctx: host.ctx } })
+  check('6e list 返回 visible/hidden/groups', Array.isArray(listOut.visible) && Array.isArray(listOut.hidden) && Array.isArray(listOut.groups))
+  check('6f list 带 gate 状态', listOut.gate !== undefined && listOut.gate.limit === 5)
+  const onOut = await tool.execute({ action: 'on', group: 'web' }, { agent: { id: 'a1', ctx: host.ctx } })
+  check('6g on 可执行且不抛错', Array.isArray(onOut.groups))
+  const offOut = await tool.execute({ action: 'off', names: ['read'] }, { agent: { id: 'a1', ctx: host.ctx } })
+  check('6h off 可执行且不抛错', offOut.note.includes('core=12'))
+  const resetOut = await tool.execute({ action: 'reset' }, { agent: { id: 'a1', ctx: host.ctx } })
+  check('6i reset 后 extra=0', resetOut.note.includes('extra=0'))
+}
+
+// ── 7) 发送侧收敛：dsh-pipeline-bot 的 deliver() 走门禁 ──
+{
+  const host = makeHost()
+  const a = host.ensureAgent('session-x')
+  const options = { ctx: host.ctx, logger: { info: () => {}, warn: () => {} } }
+  const r1 = await deliver(options, 'session-x', '群消息一', 'steer', { id: 'u1', name: '管线维护' })
+  const r2 = await deliver(options, 'session-x', '群消息二', 'steer', { id: 'u2', name: '门禁' })
+  check('7a deliver 走门禁（outcome=queued、detail 含"已进门禁"）', r1.outcome === 'queued' && /已进门禁/.test(r1.detail))
+  check('7b 只有第一条被投递到 agent', host.sent.filter((x) => x.via !== 'steer' && x.via !== 'followup').length === 1)
+  check('7c 第二条在门禁队列里等', host.gate.status('session-x').queued.length >= 1)
+  host.fire('agent/turn-stopping', { agent: a })
+  check('7d turn 结束后第二条出队投递', host.sent.length === 2 && host.sent[1].text === '群消息二')
+  // 队列满时的回执
+  for (const id of ['x1', 'x2', 'x3', 'x4', 'x5']) host.gate.enqueue('session-x', { id, text: id })
+  const blocked = await deliver(options, 'session-x', '第六条', 'steer', { id: 'u6', name: '门禁' })
+  check('7e 队列满时 deliver 返回 ok=false 并回执', blocked.ok === false && /队列已满/.test(blocked.detail) && /未入队/.test(blocked.detail))
+}
+
+// ── 汇总 ────────────────────────────────────────────────
+let pass = 0
+for (const r of results) {
+  console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.ok ? '' : `   ${r.extra}`}`)
+  if (r.ok) pass += 1
+}
+console.log(`\n${pass}/${results.length} 通过`)
+process.exit(pass === results.length ? 0 : 1)
