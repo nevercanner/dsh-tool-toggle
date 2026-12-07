@@ -1,6 +1,6 @@
 {
   "name": "@dsh-external/dsh-tool-toggle",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "会话内工具开关：默认只放行核心工具，其余工具按会话按需打开，直接砍掉每轮请求的 schema token",
   "private": true,
   "type": "module",
