@@ -196,6 +196,17 @@ deny 集合 —— 结果回了就不在队列里自然不再禁止，结果迟�
 `stableTurns` 轮内的工具不因一次未回结果被临时禁止。轮次不可知（turn/callTurn 缺失）时
 不判，宁可漏禁止也不误禁止。失败 fail-open：warn 一条，集合原样保留。
 
+面板与诊断：`tool_permission list` 把两类卸载**分开报** —— `released`（本轮清理强制卸载）与
+`expiring`（本轮 expiry 临时禁止）。两者都在 `output.schema.properties` 里显式声明为
+`array of string`（不进 `required`，因为 `gate` 这类条件字段不该被牵连），
+`tests/cleanup.test.mjs` 的 S1 用**真跑出来的返回值抽键**与 schema 双向对照，并覆盖
+`gate.showInUi` 的两种配置 —— 「返回值加了字段、schema 忘了加」会直接红，不必等真宿主的
+输出校验报错（`released` 就曾这样裸奔：返回值有、schema 没有，假宿主不校验，全绿）。
+
+轮次解析只有一处（`resolveTurn`）：`payload.turn` 给了就用，没给才用 `state.turns + 1`，
+清理与 expiry 共用它。两处各写一遍时，改一处忘另一处就会出现「清理按 turn 6 算、expiry 按
+turn 5 算」这类只差一轮的错位 —— 两边都不报错，只是判定年龄差 1。
+
 `'turn'` / `'ttl'` 是**配置位**：配了会 warn「未实现」并回退 `'call'`，不静默改变行为。
 
 `chain` 在默认参数下与分数判定**冗余**，这是算出来的，不是缺陷：`recency = 1 − age / (lookbackTurns + 1)`、
@@ -246,7 +257,7 @@ cleanup:
 ```bash
 DSH_CHECKOUT=<checkout> bash scripts/build.sh   # tsc 编译 src → lib
 node tests/gate.test.mjs                        # 44 项断言（开关/门禁）
-node tests/cleanup.test.mjs                     # 37 项断言（清理纯函数 + 保护规则 + fail-open + fixture 硬指标）
+node tests/cleanup.test.mjs                     # 47 项断言（清理纯函数 + 保护规则 + fail-open + fixture 硬指标 + schema 形状 + expiry 接线 + 轮次同源）
 node tests/history.test.mjs                     # 26 项断言（未回调用驻留期：到达/重写/过期/幂等/接线 + chain 等效性）
 node tests/expiry.test.mjs                       # 14 项断言（调用级临时令牌：同轮不启停/K 轮稳定/callId 生命周期/孤儿忽略）
 node scripts/cleanup-projection.mjs             # 真实会话复跑对比（读阶段一的 JSONL）

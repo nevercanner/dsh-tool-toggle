@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+### 变更：`list` 报 `expiring`、`released` 补进 schema、轮次解析收敛到 `resolveTurn`
+
+- 病灶一：`released` 一直在 `list` 返回值里（面板与 B5 都在读），却从未写进 `output.schema.properties`，而顶层是 `additionalProperties: false` —— 测试里的假 host 不跑宿主的输出校验，于是「声明与实现漂移」全绿通过，只有真宿主（或校验器收紧时）才炸，与 `gate.current` 的 `type: ['string','null']` 是同一个失败模式：测试绿、上线报。
+- 病灶二：`evaluateExpiry` 算出的 `expiryDenied` 对外完全不可见（`list` 只报 `forceDenied`），线上无法区分「清理卸的」与「结果未回临时禁的」。
+- 病灶三：`runCleanup` 与 expiry 各写一遍 `hostTurn > 0 ? hostTurn : state.turns + 1`，改一处忘另一处就会出现「清理按 turn 6、expiry 按 turn 5」这类只差一轮的错位，两边都不报错，只是判定年龄差 1。
+- 改法：抽出 `resolveTurn(state, payload)` 两个消费者共用；`list` 增 `expiring: [...state.expiryDenied].sort()`；`output.schema.properties` 显式声明 `released` / `expiring`（`array of string`，不进 `required`；`additionalProperties: true` 只留给 `gate` 里可为 `null` 的 `current`/`currentText`）。
+- 测试：`tests/cleanup.test.mjs` 新增 S1-a…d（schema 形状 + 双向覆盖，两个 host 分别跑 `showInUi:false`/`true`）、W1a…d / W2（expiry 接线：入队 → 超窗禁止 → `list.expiring` 可见 → 结果回来解禁）、C2（宿主缺 `turn` 时清理与 expiry 同源）。37 → 47 项。
+- 证据（先红后绿，实测复现）：删掉 `output.schema.properties` 里 `released`/`expiring` 两行声明后 rebuild，S1-b/S1-d 红在 `missing=released,expiring`（45/47），恢复声明后 47/47 —— 这条断言真的抓得住「返回值加了、schema 没加」。全量 `npm test` 180 条全绿。
+
 ### 新增：`cleanup.expiry` 调用级临时令牌（`mode: 'call'` 最小可用）
 
 - 病灶：`expiry.mode: 'call'` 的调用级临时令牌在代码里不存在 —— `pendingExpiryTurns` 只是给 `inflight` 保护加驻留期，`chain` 收窄也只是补丁；「call 入队 → result 出队 → 下一轮请求组装前从 deny 移除」这条请求级通路没有实现。

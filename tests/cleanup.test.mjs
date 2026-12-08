@@ -114,7 +114,8 @@ function makeHost(options = {}) {
     defaultDeny: [],
     turnScoped: true,
     diagnostics: { enabled: false, path: '/tmp/unused.jsonl' },
-    gate: { enabled: false, limit: 5, showInUi: false },
+    // 默认 false（与生产默认 true 相反）：S1 要两种都跑，靠 options.gate 显式指定
+    gate: options.gate ?? { enabled: false, limit: 5, showInUi: false },
     cleanup: options.cleanup ?? { enabled: true, lookbackTurns: 5, dropThreshold: 0.35, protect: [] },
   }
 
@@ -237,6 +238,35 @@ function makeHost(options = {}) {
   await host.emit('agent/pre-step', { agent, turn: 2, step: 1 })
   const infos = host.infos.filter((m) => m.includes('cleanup turn='))
   check('C1 清理按宿主 turn 计（1 → 2 各一次）', infos.length === 2 && infos[0].includes('turn=1') && infos[1].includes('turn=2'), infos.join(' | '))
+}
+
+// ── C2. 宿主没给 payload.turn 时，清理与 expiry 两个消费者必须落在同一个 turn ──
+//
+// 这就是 resolveTurn 抽取要防的错位：两处各写一遍 `hostTurn > 0 ? hostTurn : state.turns + 1`，
+// 改一处忘另一处，就会出现「清理按 turn 6 算、expiry 按 turn 5 算」—— 两边都不报错，
+// 只是判定年龄差 1，日志看起来完全正常。这里让两者在同一轮各打一条带 turn 的日志来对齐。
+{
+  // 注意 seq：宿主自己的编号从 1 起，夹具的 logOf 从 0 起。expiry 的增量游标初值是 0
+  // （`seq <= cursor` 才跳过），所以这里显式给一个 seq≥1 的未回调用，避免测到夹具的
+  // 「第 0 条事件」边界上 —— 那条边界是宿主编号约定问题，不是本断言要证明的东西。
+  const log = logOf([{ turn: 1, name: 'ops_bash' }]) // seq 0,1
+  log.push({ type: 'tool/call', seq: 5, data: { turn: 1, step: 1, callId: 'c2', name: 'edit', arguments: '{}' } })
+  const host = makeHost({
+    log,
+    cleanup: { enabled: true, lookbackTurns: 5, dropThreshold: 0, protect: [] },
+  })
+  const agent = host.ensureAgent('c2g')
+  await host.emit('agent/created', { agent })
+  await host.emit('agent/pre-step', { agent }) // 无 turn：resolveTurn 走 state.turns + 1
+  await host.emit('agent/turn-stopping', { agent })
+  await host.emit('agent/pre-step', { agent })
+  await host.emit('agent/turn-stopping', { agent })
+  await host.emit('agent/pre-step', { agent })
+  const cleanupTurns = host.infos.filter((m) => m.includes('cleanup turn=')).map((m) => Number(/turn=(\d+)/.exec(m)?.[1]))
+  const expiryTurns = host.infos.filter((m) => m.includes('expiry turn=')).map((m) => Number(/turn=(\d+)/.exec(m)?.[1]))
+  check('C2 宿主缺 turn 时清理与 expiry 同源（都为 1,2,3）',
+    cleanupTurns.join(',') === '1,2,3' && expiryTurns.join(',') === '3',
+    `cleanup=${cleanupTurns.join(',')} expiry=${expiryTurns.join(',')} | ${host.infos.join(' | ')}`)
 }
 
 // ── D. fail-open ────────────────────────────────────────────────────
@@ -417,6 +447,104 @@ function makeHost(options = {}) {
     host.infos.some((message) => message.includes('inflight expired turn=3') && message.includes('workflow')),
     host.infos.join(' | '))
 }
+// ── S1. output.schema 与 list 返回值的形状一致性（不依赖宿主校验器） ──
+//
+// 病灶：`released` 一直在 `execute` 的 `list` 返回值里（面板和 B5 都在读），但从未写进
+// `output.schema.properties`，而顶层是 `additionalProperties: false`。测试里的假 host 不跑
+// 宿主的输出校验，于是「声明与实现漂移」全绿通过，只有真宿主（或校验器收紧时）才报 ——
+// 与 gate.current 那次 `type: ['string','null']` 同一个失败模式：测试绿、上线炸。
+//
+// 断言的取法很关键：**从真跑出来的返回值抽键**，与 schema 的 `properties` 双向对照。
+// 不比对硬编码名单、也不比对 `LIST_KEYS` 常量 —— 那是第二份真相，只能保证「常量被用了两次」，
+// 保证不了「返回值就是那个常量」。
+//
+// 两个 host 各跑一次：`showInUi:false` 覆盖「gate 不出现」、`showInUi:true` 覆盖「gate 出现」。
+// 只跑一种配置，另一条的声明遗漏永远测不到；夹具默认 `showInUi:false`（上方 config），
+// 单跑默认值等于把 gate 分支整段跳过。
+// 用两个 host 而不是同一 host 跑两遍：同一 host 会共享 expiryCursor/forceDenied/lastCleanupTurn
+// 等状态，第二次的返回值可能被第一次的副作用污染，showInUi 就不是唯一变量了。
+{
+  const problems = (node, path, out) => {
+    if (!node || typeof node !== 'object') return
+    if (Array.isArray(node.type)) out.push(`${path}.type 是数组 ${JSON.stringify(node.type)}（宿主只接受单个 type 字符串）`)
+    if (node.type === 'array' && !node.items) out.push(`${path} 是 array 但缺 items`)
+    for (const [key, child] of Object.entries(node.properties ?? {})) problems(child, `${path}.${key}`, out)
+    if (node.items) problems(node.items, `${path}[]`, out)
+    if (node.additionalProperties && typeof node.additionalProperties === 'object') problems(node.additionalProperties, `${path}.*`, out)
+  }
+  const listOf = async (gate) => {
+    const host = makeHost({ gate })
+    const agent = host.ensureAgent('s1')
+    await host.emit('agent/created', { agent })
+    const shape = await host.ctx.__tool.execute({ action: 'list' }, { agent })
+    return { host, shape, schema: host.ctx.__tool.output.schema }
+  }
+  const off = await listOf({ enabled: false, limit: 5, showInUi: false })
+  const on = await listOf({ enabled: false, limit: 5, showInUi: true })
+
+  const shapeErrors = []
+  problems(off.schema, 'output.schema', shapeErrors)
+  check('S1-a schema 形状合法（type 非数组、array 有 items）', shapeErrors.length === 0, shapeErrors.join(' | '))
+
+  // 正向：返回值里出现的键，schema 必须已声明（gate 不豁免 —— 出现了就必须声明）
+  const declared = Object.keys(off.schema.properties ?? {})
+  const missing = Object.keys(off.shape).filter((key) => !declared.includes(key))
+  check('S1-b 返回值每个键都已在 schema 声明（showInUi:false）', missing.length === 0, `missing=${missing.join(',')}`)
+
+  // 反向：schema 声明的键（除条件字段 gate）必须真的出现，且 required 的键都在。
+  // 与 S1-b 分工不重叠，别当成冗余删掉：S1-b 防「返回值多字段」，这里防「schema 死字段」+「required 缺键」。
+  const unused = declared.filter((key) => key !== 'gate' && !(key in off.shape))
+  const requiredMissing = (off.schema.required ?? []).filter((key) => !(key in off.shape))
+  check('S1-c schema 无死字段、required 键都出现（showInUi:false）',
+    unused.length === 0 && requiredMissing.length === 0,
+    `unused=${unused.join(',')} requiredMissing=${requiredMissing.join(',')}`)
+
+  // showInUi:true：gate 出现 → 必须已声明；其余键照样正向检查
+  const onMissing = Object.keys(on.shape).filter((key) => !declared.includes(key))
+  check('S1-d showInUi:true 时 gate 出现且已声明',
+    Object.prototype.hasOwnProperty.call(on.shape, 'gate') && onMissing.length === 0,
+    `gate=${Object.prototype.hasOwnProperty.call(on.shape, 'gate')} missing=${onMissing.join(',')}`)
+}
+
+// ── W1/W2. expiry 接线：入队 → 超窗禁止 → list.expiring 可见 → 结果回来解禁 ──
+//
+// 纯函数测试（tests/expiry.test.mjs 的 E1–E5）盖不到这段接线：`payload.turn` 有没有一路
+// 传到 `evaluateExpiry`、`cleanup.expiry.stableTurns` 有没有读对、deny 有没有真的经
+// `applyTo` 落到 `restrict`、`list.expiring` 有没有把 `expiryDenied` 报出来。
+// 这里全走装配后的路径。
+//
+// dropThreshold 设 0：本段只验 expiry，不能让 cleanup 顺手把 edit 卸掉 —— 否则
+// released 与 expiring 混在一起，W1c 就分不清「清理卸的」还是「结果未回禁的」。
+{
+  const log = logOf([{ turn: 1, name: 'edit' }, { turn: 3, name: 'edit', callId: 'c9', answered: false }])
+  const host = makeHost({
+    log,
+    cleanup: { enabled: true, lookbackTurns: 5, dropThreshold: 0, protect: [] },
+  })
+  const agent = host.ensureAgent('w1')
+  await host.emit('agent/created', { agent })
+  await host.emit('agent/pre-step', { agent, turn: 6, step: 1 })
+  const listed = await host.ctx.__tool.execute({ action: 'list' }, { agent })
+  const allows = host.allows.get('w1') ?? []
+  check('W1a 结果迟迟未回且超出 stableTurns → expiring 报出该工具',
+    (listed.expiring ?? []).includes('edit'), `expiring=${JSON.stringify(listed.expiring)}`)
+  check('W1b 真的走 restrict：allow 里已无 edit', !allows.includes('edit'), allows.join(','))
+  check('W1c 与 released 分开报（本次清理没卸 edit）',
+    !(listed.released ?? []).includes('edit'), `released=${JSON.stringify(listed.released)}`)
+  check('W1d 打一条 expiry 日志（可观测：turn/denied/pending 都在）',
+    host.infos.some((m) => m.includes('expiry turn=6') && m.includes('edit') && m.includes('pending=')),
+    host.infos.join(' | '))
+
+  // 结果补回（真实到达，不是折叠重写）：下一轮全量重算 → 解禁
+  log.push({ type: 'tool/result', seq: 900, data: { callId: 'c9', message: { role: 'tool', content: 'ok' } } })
+  await host.emit('agent/pre-step', { agent, turn: 7, step: 1 })
+  const listed2 = await host.ctx.__tool.execute({ action: 'list' }, { agent })
+  const allows2 = host.allows.get('w1') ?? []
+  check('W2 结果到达后下一轮解禁（expiring 空、edit 回到 allow）',
+    (listed2.expiring ?? []).length === 0 && allows2.includes('edit'),
+    `expiring=${JSON.stringify(listed2.expiring)} allows=${allows2.join(',')}`)
+}
+
 // ── 汇总 ────────────────────────────────────────────────────────────
 const failed = results.filter((r) => !r.ok)
 for (const r of results) console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? ` — ${r.extra}` : ''}`)

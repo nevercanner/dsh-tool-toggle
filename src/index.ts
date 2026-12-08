@@ -1002,6 +1002,18 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     return history
   }
   /**
+   * 本轮宿主 turn 的唯一解析点：宿主给了就用，没给（诊断/测试路径）才用「已结束轮数 + 1」补齐。
+   * `state.turns` 由 `endTurnScope`（agent/turn-stopping）推进，与 `agent/pre-step` 的
+   * `payload.turn` 同一套编号。清理与 expiry 两个消费点必须共用这一处 —— 否则一方改了
+   * 取法、另一方忘改，就会出现「清理按 turn 6 算、expiry 按 turn 5 算」这类只差一轮的错位，
+   * 而这种错位在日志里看起来完全正常（两边都不报错，只是判定的年龄差 1）。
+   */
+  const resolveTurn = (state: AgentState, payload: any): number => {
+    const hostTurn = typeof payload?.turn === 'number' ? payload.turn : 0
+    return hostTurn > 0 ? hostTurn : state.turns + 1
+  }
+
+  /**
    * 每轮强制清理：在**工具定义组装前**把该卸的工具算出来写进 `forceDenied`。
    *
    * 不询问模型 —— 让模型自己决定关（MemTool 的 0–60%）不可靠。
@@ -1011,8 +1023,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     const state = stateOf(agentId)
     const agent = ctx.agents?.get?.(agentId)
     if (!agent) return
-    const hostTurn = typeof payload?.turn === 'number' ? payload.turn : 0
-    const turn = hostTurn > 0 ? hostTurn : state.turns + 1
+    const turn = resolveTurn(state, payload)
     if (state.lastCleanupTurn === turn) return // 同一轮只算一次
     const history = readHistory(agent, state, turn)
     state.lastCleanupTurn = turn
@@ -1113,8 +1124,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
         try {
           const state = states.get(agentId)
           if (state) {
-            const hostTurn = typeof payload?.turn === 'number' ? payload.turn : 0
-            const turn = hostTurn > 0 ? hostTurn : state.turns + 1
+            const turn = resolveTurn(state, payload)
             const denied = evaluateExpiry(state.expiry, {
               turn,
               stableTurns: expiryConfig.stableTurns,
@@ -1215,6 +1225,10 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
           visible: { type: 'array', items: { type: 'string' } },
           hidden: { type: 'array', items: { type: 'string' } },
           groups: { type: 'array', items: { type: 'string' } },
+          /** 本轮被清理强制卸载的工具（面板据此显示为关闭，不是「面板开着、实际没注入」） */
+          released: { type: 'array', items: { type: 'string' } },
+          /** 本轮被 expiry（调用级临时令牌）禁止的工具：与 released 分开报，两者触发点不同 */
+          expiring: { type: 'array', items: { type: 'string' } },
           gate: {
             type: 'object',
             // 宿主的 schema 校验器拒绝 type 数组（['string','null'] 会报
@@ -1400,6 +1414,9 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
         groups: Object.keys(config.groups),
         /** 本轮被清理强制卸载的工具（面板据此显示为关闭，不是「面板开着、实际没注入」） */
         released: [...state.forceDenied].sort(),
+        /** 本轮被 expiry（调用级临时令牌）禁止的工具：与 released 分开报，面板才能
+         *  区分「清理卸载」和「结果迟迟未回被临时禁止」—— 两者触发点、生命周期都不同 */
+        expiring: [...state.expiryDenied].sort(),
         turn: {
           number: state.turns,
           opened: [...state.turnExtra].sort(),
