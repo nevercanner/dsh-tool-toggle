@@ -343,5 +343,10 @@ git remote 是 `gh-proxy.com` 镜像，凭证 helper 没配（`credential.https:
 GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=D:\dsh-plugins\_gh-askpass.cmd git -c credential.helper= push origin main vX.Y.Z
 ```
 
+**推 tag 和建 Release 必须绑成一步**：`git push origin vX.Y.Z` 之后必须
+`gh release create vX.Y.Z` —— 只有 tag 没有 Release 时，市场和安装入口拿到的
+还是旧版本，等于没发（本仓库 `v0.1.1`、`v0.5.3` 都踩过：tag 推了、Release 漏建，
+事后才发现）。发完用 `gh release list` 回读确认每个 tag 都有 Release。
+
 `src/types/cordis.d.ts` 提供了 `@deepseek-ai/cordis`
 的 ambient 声明，让 `check` 在缺少 cordis 类型包时仍能给出真实结论。
