@@ -58,6 +58,9 @@ cleanup:                                        # 每轮强制清理（阶段二
   protectCore: false                            # 默认 false：没在用的 core 也会被清
   coreGrace: 0.5                                # core 的宽松阈值乘子（0.5 = 只需一半分数就留）
   pendingExpiryTurns: 2                         # 未回调用的驻留期（轮）；超期撤销 inflight 保护，0 = 永不回收
+  expiry:                                        # 调用级临时令牌（阶段四）
+    mode: call                                   # 只有 'call' 已实现；'turn'/'ttl' 是配置位，配了回退 'call' 并 warn
+    stableTurns: 2                               # 连续 K 轮在用保持稳定（lastUsedTurn 落在最近 K 轮内不临时禁止）
 ```
 
 ### 会话中途接入的工具（`tools/change` 同步）
@@ -179,6 +182,22 @@ header 早于首个 `turn/start` 时取首轮编号并打 `header-before-first-t
 真实会话上这条的触发次数是 0（`calls without result: 0`），所以它在真实数据里只能证明「不误伤」，
 证明不了「有收益」；它防的是中断/截断这类真会话里没出现的情况，行为由 `tests/history.test.mjs` 的合成事件覆盖。
 
+### 调用级临时令牌（`cleanup.expiry`，阶段四）
+
+`expiry.mode: 'call'`（默认）把「正在被用」交给 **callId 生命周期**而不是轮次打分：`tool/call`
+入队（callId → 工具名与轮次）、`tool/result` 出队；下一轮请求组装前 `evaluateExpiry()` 从队列**重算**
+deny 集合 —— 结果回了就不在队列里自然不再禁止，结果迟迟不回且超出 `stableTurns` 窗口才临时禁止。
+折叠重写（同一 callId 的第二份 result）记 `rewriteSeq`、不重置 `resultSeq`，重写不是新结果，
+不能延长驻留。孤儿 result（fork 跨会话）忽略不抛。
+
+与 `forceDenied` 分开持有、分开触发：`forceDenied` 轮级（`runCleanup` 每轮算一次），
+`expiryDenied` 请求级（`evaluateExpiry` 每次请求组装前算一次），`compile()` 的 deny 取并集 ——
+清理与过期不合并成一个函数。「连续 K 轮在用保持稳定」：`usage.lastUsedTurn` 落在最近
+`stableTurns` 轮内的工具不因一次未回结果被临时禁止。轮次不可知（turn/callTurn 缺失）时
+不判，宁可漏禁止也不误禁止。失败 fail-open：warn 一条，集合原样保留。
+
+`'turn'` / `'ttl'` 是**配置位**：配了会 warn「未实现」并回退 `'call'`，不静默改变行为。
+
 `chain` 在默认参数下与分数判定**冗余**，这是算出来的，不是缺陷：`recency = 1 − age / (lookbackTurns + 1)`、
 `score = 0.5 × recency`，默认 `lookbackTurns: 5` 时链窗口内 age 0/1 的分数是 0.5 / 0.4167，
 本来就高于阈值（非 core 0.3、core 0.15），而 `chain` 只覆盖 age 0/1 —— 于是 `chainTurns: 0` 与默认 1
@@ -229,6 +248,7 @@ DSH_CHECKOUT=<checkout> bash scripts/build.sh   # tsc 编译 src → lib
 node tests/gate.test.mjs                        # 44 项断言（开关/门禁）
 node tests/cleanup.test.mjs                     # 37 项断言（清理纯函数 + 保护规则 + fail-open + fixture 硬指标）
 node tests/history.test.mjs                     # 26 项断言（未回调用驻留期：到达/重写/过期/幂等/接线 + chain 等效性）
+node tests/expiry.test.mjs                       # 14 项断言（调用级临时令牌：同轮不启停/K 轮稳定/callId 生命周期/孤儿忽略）
 node scripts/cleanup-projection.mjs             # 真实会话复跑对比（读阶段一的 JSONL）
 npm run check                                   # tsc --noEmit（无 checkout 时自动找 npx 缓存里的 tsc）
 npm run verify                                  # check + test

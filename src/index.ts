@@ -20,6 +20,13 @@ import z from '@deepseek-ai/schemastery'
 import { createDiagnostics, tokensOfDefinition } from './diagnostics.js'
 import { planCleanup } from './cleanup.js'
 import { collectHistory } from './history.js'
+import {
+  createExpiryState,
+  evaluateExpiry,
+  expiryDequeue,
+  expiryEnqueue,
+  type ExpiryState,
+} from './expiry.js'
 
 /**
  * 全仓唯一的 token 估算口径（chars/4）。测试与脚本从入口 re-export 拿，
@@ -141,6 +148,21 @@ export const Config = z.object({
        * 0 = 永不回收（旧行为），只在调试时用。
        */
       pendingExpiryTurns: z.number().default(2),
+      /**
+       * 调用级临时令牌（expiry）：`tool/call` 有、`tool/result` 迟迟没有时，
+       * 由 callId 生命周期决定临时禁止，而不是由轮次打分。
+       *
+       * 本轮只实现 `'call'`（默认）。`'turn'` / `'ttl'` 是**配置位**：
+       * 配了会 warn「未实现」并回退 `'call'`，不静默改变行为。
+       */
+      expiry: z
+        .object({
+          /** 过期模式；只有 'call' 已实现，其余值回退 'call' 并留 warn */
+          mode: z.string().default('call'),
+          /** 连续 K 轮在用保持稳定：lastUsedTurn 落在最近这么多轮内的工具不被临时禁止 */
+          stableTurns: z.number().default(2),
+        })
+        .default({ mode: 'call', stableTurns: 2 }),
     })
     .default({
       enabled: true,
@@ -150,6 +172,7 @@ export const Config = z.object({
       protectCore: false,
       coreGrace: 0.5,
       pendingExpiryTurns: 2,
+      expiry: { mode: 'call', stableTurns: 2 },
     }),
   /**
    * 群消息门禁：同一 agent 内把群消息**串行化**，处理一条再接一条。
@@ -186,6 +209,8 @@ export interface PluginConfig {
     coreGrace?: number
     /** 未回调用驻留期（轮）；缺省 2，0 = 永不回收 */
     pendingExpiryTurns?: number
+    /** 调用级临时令牌；mode 只有 'call' 已实现，'turn'/'ttl' 回退 'call' */
+    expiry?: { mode?: string; stableTurns?: number }
   }
   gate: { enabled: boolean; limit: number; showInUi: boolean }
 }
@@ -232,6 +257,16 @@ type AgentState = {
    *  - 显式 `action:"on"` 能精准地把某个工具从这里摘掉（用户明确要开就开）
    */
   forceDenied: Set<string>
+  /**
+   * 调用级临时令牌的请求级 deny（expiry.mode:'call'）。
+   * 与 forceDenied 分开持有、分开触发：forceDenied 轮级（runCleanup），
+   * expiryDenied 请求级（evaluateExpiry，每次请求组装前重算）；compile 取并集。
+   */
+  expiryDenied: Set<string>
+  /** callId 生命周期队列（expiry）：call 入队、result 出队 */
+  expiry: ExpiryState
+  /** expiry 队列的增量游标（独立于 logCursor，折叠重写不再喂新 call） */
+  expiryCursor: number
   /** 显式 pin（永不自动卸载）：配置 cleanup.protect + 运行期 scope:"session" 的 on */
   pinned: Set<string>
   /** 每工具调用画像，清理打分用（与 diagnostics 无关，关掉埋点也照常维护） */
@@ -599,6 +634,8 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       ...state.denied,
       ...state.turnDenied,
       ...state.forceDenied,
+      // 请求级临时禁止（expiry）：与轮级 forceDenied 取并集，各自触发点独立
+      ...state.expiryDenied,
     ]
     for (const name of [...allow]) {
       if (denyPatterns.some((pattern) => matchesTool(name, pattern))) allow.delete(name)
@@ -636,6 +673,9 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
         turnExtra: new Set<string>(),
         turnDenied: new Set<string>(),
         forceDenied: new Set<string>(),
+        expiryDenied: new Set<string>(),
+        expiry: createExpiryState(),
+        expiryCursor: 0,
         pinned: new Set<string>(config.cleanup?.protect ?? []),
         usage: new Map<string, { lastUsedTurn?: number; count: number }>(),
         logCursor: 0,
@@ -943,6 +983,22 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     })
     // 增量游标：只增不减，避免重扫时重复累加 count。
     state.logCursor = Math.max(state.logCursor, history.cursor)
+
+    // expiry 队列：独立游标，只喂比它新的 call/result（折叠重写会再落一条 result，
+    // 第二份由 expiryDequeue 里的 done 集合识别为 rewrite，不延长驻留）
+    for (const event of log) {
+      const seq = Number(event?.seq ?? 0)
+      if (!Number.isFinite(seq) || seq <= state.expiryCursor) continue
+      const data = event?.data ?? {}
+      if (event.type === 'tool/call') {
+        expiryEnqueue(state.expiry, { callId: data.callId, name: data.name, turn: data.turn })
+      } else if (event.type === 'tool/result') {
+        const message = data?.message ?? {}
+        const callId = String(message.toolCallId ?? message.source?.callId ?? data.callId ?? '')
+        if (callId !== '') expiryDequeue(state.expiry, callId, seq)
+      }
+    }
+    state.expiryCursor = log.length > 0 ? Math.max(state.expiryCursor, Number(log[log.length - 1]?.seq ?? 0)) : state.expiryCursor
     return history
   }
   /**
@@ -1027,7 +1083,20 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
   }
 
   const cleanupConfig = config.cleanup
-    ?? { enabled: true, lookbackTurns: 5, dropThreshold: 0.3, protect: [], protectCore: false, coreGrace: 0.5, pendingExpiryTurns: 2 }
+    ?? { enabled: true, lookbackTurns: 5, dropThreshold: 0.3, protect: [], protectCore: false, coreGrace: 0.5, pendingExpiryTurns: 2, expiry: { mode: 'call', stableTurns: 2 } }
+
+  // expiry.mode 校验：只有 'call' 已实现；'turn'/'ttl' 是配置位 —— 回退默认并留 warn，
+  // 不静默改变行为（配置非法同样回退 'call'）。
+  const expiryRaw = cleanupConfig.expiry
+  const expiryMode = typeof expiryRaw?.mode === 'string' && expiryRaw.mode !== ''
+    ? expiryRaw.mode
+    : 'call'
+  if (expiryMode !== 'call') {
+    ctx.logger?.warn?.(
+      `[dsh-tool-toggle] expiry.mode "${expiryMode}" 未实现，本轮回退 'call'（配置位保留，不静默改变行为）`,
+    )
+  }
+  const expiryConfig = { mode: 'call' as const, stableTurns: Math.max(0, Number(expiryRaw?.stableTurns ?? 2) || 0) }
 
   if (diagnostics || cleanupConfig.enabled) {
     ctx.on('agent/pre-step', (payload: any, next: () => Promise<unknown>) => {
@@ -1038,6 +1107,29 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
           runCleanup(agentId, payload)
         } catch (error) {
           ctx.logger?.warn?.(`dsh-tool-toggle: cleanup failed, keeping tool set unchanged: ${String(error)}`)
+        }
+        // expiry（请求级，与轮级 runCleanup 分开触发、分开持有）：每次请求组装前
+        // 从 callId 队列重算 deny 集合；变了才 applyTo（compile 与 forceDenied 取并集）
+        try {
+          const state = states.get(agentId)
+          if (state) {
+            const hostTurn = typeof payload?.turn === 'number' ? payload.turn : 0
+            const turn = hostTurn > 0 ? hostTurn : state.turns + 1
+            const denied = evaluateExpiry(state.expiry, {
+              turn,
+              stableTurns: expiryConfig.stableTurns,
+              usage: Object.fromEntries(state.usage),
+            })
+            const next = new Set(denied)
+            const changed = next.size !== state.expiryDenied.size || [...next].some((name) => !state.expiryDenied.has(name))
+            state.expiryDenied = next
+            if (changed) applyTo(agentId)
+            if (denied.length > 0) {
+              ctx.logger?.info?.(`dsh-tool-toggle: expiry turn=${turn} denied=${denied.join(',')} pending=${state.expiry.pending.size}`)
+            }
+          }
+        } catch (error) {
+          ctx.logger?.warn?.(`dsh-tool-toggle: expiry failed, keeping tool set unchanged: ${String(error)}`)
         }
       }
       if (diagnostics) {

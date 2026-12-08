@@ -1,6 +1,6 @@
 {
   "name": "@dsh-external/dsh-tool-toggle",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "DSH 会话内工具权限开关：每轮可指定默认允许/禁止哪些工具，临时打开的工具轮末自动回收，隐藏即从 schema 移除省 token",
   "type": "module",
   "main": "./lib/index.js",
@@ -44,7 +44,7 @@
     "build": "bash scripts/build.sh",
     "build:node": "node scripts/tsc.mjs -p tsconfig.json",
     "check": "node scripts/tsc.mjs -p tsconfig.json --noEmit",
-    "test": "node tests/gate.test.mjs && node tests/diagnostics.test.mjs && node tests/cleanup.test.mjs && node tests/history.test.mjs && node tests/known-sync.test.mjs && node tests/real-session-baseline.test.mjs",
+    "test": "node tests/gate.test.mjs && node tests/diagnostics.test.mjs && node tests/cleanup.test.mjs && node tests/history.test.mjs && node tests/expiry.test.mjs && node tests/known-sync.test.mjs && node tests/real-session-baseline.test.mjs",
     "verify": "npm run check && npm test",
     "tools:report": "node scripts/tool-report.mjs",
     "tools:fixture": "node tests/fixture-diagnostics.mjs",

@@ -4,6 +4,22 @@
 
 ## [Unreleased]
 
+### 新增：`cleanup.expiry` 调用级临时令牌（`mode: 'call'` 最小可用）
+
+- 病灶：`expiry.mode: 'call'` 的调用级临时令牌在代码里不存在 —— `pendingExpiryTurns` 只是给 `inflight` 保护加驻留期，`chain` 收窄也只是补丁；「call 入队 → result 出队 → 下一轮请求组装前从 deny 移除」这条请求级通路没有实现。
+- 改法：新增 `src/expiry.ts`（纯函数）：`expiryEnqueue`（call 入队，同一 callId 重复入队 no-op，同轮连续调用同一工具不重复启停）、`expiryDequeue`（result 出队，首次记 `resultSeq`、折叠重写记 `rewriteSeq` 且不重置 resultSeq、孤儿 result 忽略）、`evaluateExpiry`（请求组装前从 pending 队列**重算** deny 集合：驻留窗口内不判、最近 `stableTurns` 轮仍在用保持稳定、轮次不可知不判）。状态 `expiryDenied` 与轮级 `forceDenied` **分开持有、分开触发**（`runCleanup` 轮级 vs `evaluateExpiry` 请求级），`compile()` 的 deny 取并集，清理与过期不合并成一个函数。`'turn'`/`'ttl'` 是配置位：配了 warn「未实现」并回退 `'call'`。
+- 测试：`tests/expiry.test.mjs` 14 项（E1 同轮不启停 / E2 K 轮稳定 / E3 resultSeq 首次 rewriteSeq 二次 / E4 轮次不可知 / E5 全集重算不累积）。
+- 真实会话三列数字（`npm run tools:baseline`，estimator chars/4@1）：
+
+| 会话 | default / `'call'` 死 schema 占比 | token 合计 | 配对健康度 | `'turn'` |
+| --- | --- | --- | --- | --- |
+| 短（13 请求 / 692 调用） | 17/32 = 54.27% | 118,474 | dup=6 orphan=0 **callsWithoutResult=0** | n/a（未实现，留配置位） |
+| 长（25 请求 / 546 调用） | 50/66 = 73.50% | 265,092 | dup=22 orphan=0 **callsWithoutResult=0** | n/a（未实现，留配置位） |
+
+  两列同值的原因是诚实的：两个真实会话 `callsWithoutResult` 都是 0，expiry 在这些样本里
+  一次都不会触发 deny —— 它防的是中断/截断/fork 丢事件，触发面由合成事件单测覆盖。
+  「误卸重开次数」基线脚本不测运行时行为（需运行期埋点），未列入上表。
+
 ### 变更：`chain` 收窄到「上一轮」（过期保护不再被全历史 chain 吃掉）
 
 - 病灶：`chain` 原本是**全历史**（`callTurn > 0` 即入链）。`pendingExpiryTurns` 让调用在驻留期后从 `pending` 移除，但结果永远不回来的工具随即落进 `chain` 继续 keep —— `drop` 一个工具都没变，过期等于没发生（旧 T7b 之所以绿，是因为它手写 `chain: []`，绕过了生产链路）。
