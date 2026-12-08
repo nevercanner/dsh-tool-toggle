@@ -4,6 +4,44 @@
 
 ## [Unreleased]
 
+### 新增：真实会话 2×2 矩阵（`scripts/cleanup-matrix.mjs`）
+
+- 病灶：`scripts/cleanup-projection.mjs` 的口径是「`callCountTotal > 0` 就算用过」，按轮衰减根本没参与判定 —— 所以它在同一份输入上，`chainTurns 0/1` 必然同数，「2×2」是假的。
+- 改法：新脚本按 header 顺序**重放** `planCleanup`（`--drop-threshold` / `--chain-turns` / `--lookback`），输出每格 `token/请求`、非 core 死 schema（末轮 / 逐轮平均）、卸载工具数、保护原因分布；并自带两条断言：**同输入同输出**（两轮重放逐字节相同）、**chain 只增加保护**（`dropped(chain=1) ⊆ dropped(chain=0)`，反过来就报错而不是默默出一张表）。多帧 `.zstd` 逐帧解码（Node 的 `zstdDecompressSync` 只吃第一帧）；`request/header` 里**没有 `tools` 键**的部分 header 不计入样本并单列计数。
+- 测试：`tests/cleanup-matrix.test.mjs` 7 条（跳过部分 header / turn 归属 / 确定性 / chain 子集 / baseline 死比 / 清理后严格低于 baseline / 多帧解码）。全量 192 条。
+
+| 会话 | 设置 | token/请求 | 非 core 死 schema（末轮） | 非 core 死 schema（逐轮平均） | 卸载过的工具数 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 短（11 header / 163 工具） | 不清理 | 31,493 | 93.13% | 93.08% | 0 |
+| 短 | 0.3 / chain 0 | 4,440 | 66.67% | 54.66% | 156 |
+| 短 | 0.3 / chain 1 | 4,729 | 66.67% | 48.63% | 152 |
+| 短 | 0.5 / chain 0 | 1,865 | 0.00% | 12.12% | 162 |
+| 短 | 0.5 / chain 1 | 2,308 | 0.00% | 2.60% | 159 |
+| 巨（85 header / 61 工具） | 不清理 | 29,303 | 58.62% | 65.97% | 0 |
+| 巨 | 0.3 / chain 0 | 6,910 | 0.00% | 28.90% | 441 |
+| 巨 | 0.3 / chain 1 | 7,183 | 0.00% | 27.70% | 438 |
+| 巨 | 0.5 / chain 0 | 4,307 | 0.00% | 20.71% | 441 |
+| 巨 | 0.5 / chain 1 | 4,950 | 0.00% | 19.80% | 440 |
+
+口径（三条都必须记住，否则数字会被误读）：
+
+1. **分母是「非 core」**。默认 `coreTools`（`read/edit/todo_write/skill`）**不会**被放开：
+   插件的 `compile()` 把 core 当底色，清理只决定**额外**开哪些。所以「整段会话没调用过的
+   core」在真实的 `allow` 里根本不在 —— 那部分是本插件本来就要付的固定成本，算进「清理
+   没清干净」是错的归因。`dead(全量)` 也一并输出，供与阶段一口径对照。
+2. **token 是 chars/4 估算**，绝对值偏低，比例不受影响。
+3. **短会话的 `dropThreshold: 0.3` 那两行到不了 ≤5%**：兜底保住的是 `todo_write`（core，
+   `core-grace` 0.5×0.3=0.15 阈值下用过的永不掉）+ 5 个 `relevant` 命中的工具，剩下
+   9 个非 core 死 schema（`agent_teams_reassign_task`、`dsh_browser_back`、
+   `dsh_browser_reference_list`、`dsh_browser_request_takeover`、`dsh_bus_send`、
+   `list_agents`、`subagent_fork`、`tool_permission`）在整段会话里从没被调用 ——
+   它们的词面与 query 有重叠，0.3 阈值下判为 relevant。**这不是清理失灵，是「词面相关」
+   这条规则在阈值低时的固有代价**；把默认阈值提到 0.5 就能到 0%。
+4. **巨型会话 85 个 header 里有 1 个 236k token 的 MCP 尖峰**（`mcp__rea__*` 一次性接入
+   207 个工具、下一轮又全部撤掉），那是宿主侧 connect/disconnect，不是本插件能消掉的，
+   所以看「逐轮平均」而不是「峰值」。
+
+
 ### 修复：游标初值 `0` → `-1`，`seq=0` 事件不再被静默跳过
 
 - 病灶：`logCursor` 与 `expiryCursor` 初值都是 `0`，判定是 `seq > cursor`（history）与 `seq <= cursor` 跳过（expiry）。宿主 `seq` 从 1 起，所以生产上等价于「还没消费过」；但这是一个**依赖宿主编号起点**的隐式约定 —— 若宿主某天改成从 0 起，第一条 `tool/call` 既不进 `usage`（清理看不到它被调用过）、也不进 expiry 队列（超窗后不会被临时禁止），且指标上完全看不出来。

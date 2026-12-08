@@ -254,6 +254,53 @@ cleanup:
 
 运行期也可以用 `tool_permission` 的 `action:"on", scope:"session"`：会话级开启会自动进 `pinned`。
 
+## 真实会话 2×2（`npm run tools:matrix`）
+
+`scripts/cleanup-matrix.mjs` 按 header 顺序重放 `planCleanup`，把 `dropThreshold × chainTurns`
+的四格数字摊开。`cleanup-projection.mjs` 做不了这件事：它的口径是「调用过就算用过」，
+按轮衰减没参与判定，`chainTurns` 在它上面必然同数。
+
+```bash
+npm run tools:matrix -- --session <会话.zstd 或 .jsonl> [--session <第二个>] \
+  [--drop-threshold 0.3,0.5] [--chain-turns 0,1] [--lookback 5] [--json]
+```
+
+| 会话 | 设置 | token/请求 | 非 core 死 schema（末轮） | 非 core 死 schema（逐轮平均） | 卸载过的工具数 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 短（11 header / 163 工具） | 不清理 | 31,493 | 93.13% | 93.08% | 0 |
+| 短 | 0.3 / chain 0 | 4,440 | 66.67% | 54.66% | 156 |
+| 短 | 0.3 / chain 1 | 4,729 | 66.67% | 48.63% | 152 |
+| 短 | 0.5 / chain 0 | 1,865 | 0.00% | 12.12% | 162 |
+| 短 | 0.5 / chain 1 | 2,308 | 0.00% | 2.60% | 159 |
+| 巨（85 header / 61 工具） | 不清理 | 29,303 | 58.62% | 65.97% | 0 |
+| 巨 | 0.3 / chain 0 | 6,910 | 0.00% | 28.90% | 441 |
+| 巨 | 0.3 / chain 1 | 7,183 | 0.00% | 27.70% | 438 |
+| 巨 | 0.5 / chain 0 | 4,307 | 0.00% | 20.71% | 441 |
+| 巨 | 0.5 / chain 1 | 4,950 | 0.00% | 19.80% | 440 |
+
+口径（三条都必须记住，否则数字会被误读）：
+
+1. **分母是「非 core」**。默认 `coreTools`（`read/edit/todo_write/skill`）**不会**被放开：
+   插件的 `compile()` 把 core 当底色，清理只决定**额外**开哪些。所以「整段会话没调用过的
+   core」在真实的 `allow` 里根本不在 —— 那部分是本插件本来就要付的固定成本，算进「清理
+   没清干净」是错的归因。`dead(全量)` 也一并输出，供与阶段一口径对照。
+2. **token 是 chars/4 估算**，绝对值偏低，比例不受影响。
+3. **短会话的 `dropThreshold: 0.3` 那两行到不了 ≤5%**：兜底保住的是 `todo_write`（core，
+   `core-grace` 0.5×0.3=0.15 阈值下用过的永不掉）+ 5 个 `relevant` 命中的工具，剩下
+   9 个非 core 死 schema（`agent_teams_reassign_task`、`dsh_browser_back`、
+   `dsh_browser_reference_list`、`dsh_browser_request_takeover`、`dsh_bus_send`、
+   `list_agents`、`subagent_fork`、`tool_permission`）在整段会话里从没被调用 ——
+   它们的词面与 query 有重叠，0.3 阈值下判为 relevant。**这不是清理失灵，是「词面相关」
+   这条规则在阈值低时的固有代价**；把默认阈值提到 0.5 就能到 0%。
+4. **巨型会话 85 个 header 里有 1 个 236k token 的 MCP 尖峰**（`mcp__rea__*` 一次性接入
+   207 个工具、下一轮又全部撤掉），那是宿主侧 connect/disconnect，不是本插件能消掉的，
+   所以看「逐轮平均」而不是「峰值」。
+
+关键结论：**默认 `dropThreshold: 0.3` 在「工具池大且调用稀疏」的会话上到不了 ≤5%**
+（短会话 66.67%），把默认提到 **0.5** 才收敛到 0%；巨型会话的 `0.3` 已经到 0%（末轮），
+逐轮平均 20–29% 主要来自「本轮新接入、还没被调用」的工具。`chainTurns` 的作用随阈值升高而缩小：
+0.3 时它把平均死比从 54.66% 压到 48.63%（多保 1 轮），0.5 时 12.12% → 2.60%。
+
 ## 兼容
 
 `tool_toggle` 仍然可用，是 `tool_permission` 的别名（同一实现）。旧调用 `{action:"on", group:"web"}` 现在默认按**本轮**生效；要维持旧的常驻行为，显式传 `scope:"session"`。
@@ -266,6 +313,7 @@ node tests/gate.test.mjs                        # 44 项断言（开关/门禁�
 node tests/cleanup.test.mjs                     # 48 项断言（清理纯函数 + 保护规则 + fail-open + fixture 硬指标 + schema 形状 + expiry 接线 + 轮次同源）
 node tests/history.test.mjs                     # 30 项断言（未回调用驻留期：到达/重写/过期/幂等/接线 + chain 等效性）
 node tests/expiry.test.mjs                       # 14 项断言（调用级临时令牌：同轮不启停/K 轮稳定/callId 生命周期/孤儿忽略）
+node tests/cleanup-matrix.test.mjs                # 7 项断言（2×2 矩阵脚本：确定性 / chain 子集 / 部分 header / 多帧 zstd）
 node scripts/cleanup-projection.mjs             # 真实会话复跑对比（读阶段一的 JSONL）
 npm run check                                   # tsc --noEmit（无 checkout 时自动找 npx 缓存里的 tsc）
 npm run verify                                  # check + test
