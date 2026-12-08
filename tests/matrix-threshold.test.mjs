@@ -3,19 +3,24 @@
  * 2×2 矩阵的**硬指标门槛**：把已发布的数字固化成可回归断言。
  *
  * 背景：数字写进了 CHANGELOG 和 Release notes，但没有任何 CI 守护——
- * 以后有人改 dropThreshold / chainTurns / planCleanup，死 schema 占比会漂，
- * 而 npm test 仍然全绿。本文件用两份真实会话做输入，断言：
- *   · 短会话（11 header / 163 工具）：0.5 / chain 1 下逐轮均非 core 死 schema ≤ 5%
- *   · 巨会话（85 header / 61 工具）：结构性到不了 5%（本轮新接入、还没被调用的
- *     工具是固有下限，见 README 口径 4），所以门槛是「不高于已发布值 + 余量」，
- *     并同时断言严格低于不清理基线。
+ * 以后有人改 dropThreshold / chainTurns / planCleanup，死 schema 逐轮均会漂，
+ * 而 npm test 仍然全绿。
  *
- * 输入路径可用环境变量覆盖（换机器 / 换会话时）：
- *   DSH_MATRIX_SHORT_SESSION=<短会话日志>  DSH_MATRIX_GIANT_SESSION=<巨会话日志>
- * 找不到就 SKIP（与 real-session-baseline.test.mjs 的 R6 同款策略）：
- * 真实样本回归是加分项，不是本机必过项。
+ * 两级输入（env 覆盖优先）：
+ *   · 完整会话（DSH_MATRIX_SHORT_SESSION / DSH_MATRIX_GIANT_SESSION 指向落盘日志）：
+ *     T1–T4 硬门槛 —— 短会话逐轮均非 core 死 schema ≤5%（任务书硬指标）、
+ *     巨会话 ≤20%（巨会话 5% 结构性不可达，见 README 口径 4）、两份都严格低于基线。
+ *   · 仓库自带最小样本（tests/fixtures/matrix-*-sample.jsonl，各前 3 条 header）：
+ *     S1–S3 —— 只断言「清理有效（严格低于基线）」+ 巨样本 ≤20%。
+ *     **≤5% 是全量会话属性**：短会话前 3 条 header 的逐轮均就是 9.52%（早期
+ *     header 里「还没轮到被调用」的工具占分母），拿样本断言 ≤5% 是把门槛
+ *     定在样本撑不起的位置，所以样本模式不背这个数。样本保证的是「门槛测试
+ *     在 CI 里真的执行了清理逻辑」，不是「门槛数字成立」。
+ *
+ * 两层都找不到（env 没指、样本也不在）才 SKIP —— 正常 checkout 不会走到这。
  */
 import { existsSync, readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import { collectSession, readLogText, runCell, baselineOf } from '../scripts/cleanup-matrix.mjs'
 
 let passed = 0
@@ -30,41 +35,54 @@ const check = (name, ok, detail = '') => {
   }
 }
 
+const here = fileURLToPath(new URL('.', import.meta.url))
 const SHORT_DEFAULT = 'C:/Users/HUAWEI/.dsh/sessions/--D-dsh-plugins--/session-b96620b1-0916-42fb-8704-ef45f02650f2/session.v4.jsonl.zstd'
 const GIANT_DEFAULT = 'C:/Users/HUAWEI/.dsh/sessions/--D-openclaw-data-agents-shared-SOP-loop--/session-38b959e6-fd2f-440a-ab26-8bb53fe7b770/session.v4.jsonl.zstd'
-const shortPath = process.env.DSH_MATRIX_SHORT_SESSION || SHORT_DEFAULT
-const giantPath = process.env.DSH_MATRIX_GIANT_SESSION || GIANT_DEFAULT
-
-/** 门槛值：短会话 ≤5%（README 关键结论：默认 0.3 到不了，0.5 才收敛）；
- *  巨会话的 5% 是结构性不可达（本轮新接入未调用的工具），
- *  已发布最好值 19.80%（0.5 / chain 1），门槛取 20%——再漂就红。 */
-const SHORT_DEAD_CEILING = 0.05
-const GIANT_DEAD_CEILING = 0.20
 const CELL = { dropThreshold: 0.5, chainTurns: 1, lookbackTurns: 5 }
 
-const load = (path) => collectSession(readLogText(path))
+/** env 路径优先；找不到退回仓库自带最小样本；都没有返回 null（调用方 SKIP） */
+const resolveInput = (envName, defaultPath, fixture) => {
+  const candidate = process.env[envName] || defaultPath
+  if (existsSync(candidate)) return { path: candidate, mode: 'full' }
+  if (existsSync(fixture)) return { path: fixture, mode: 'sample' }
+  return null
+}
 
-if (!existsSync(shortPath)) {
-  console.log(`SKIP  短会话日志不存在：${shortPath}（设 DSH_MATRIX_SHORT_SESSION 可指定）`)
+const shortInput = resolveInput('DSH_MATRIX_SHORT_SESSION', SHORT_DEFAULT, `${here}fixtures/matrix-short-sample.jsonl`)
+const giantInput = resolveInput('DSH_MATRIX_GIANT_SESSION', GIANT_DEFAULT, `${here}fixtures/matrix-giant-sample.jsonl`)
+
+if (!shortInput) {
+  console.log(`SKIP  短会话输入不存在（env 与 fixtures 都找不到）`)
 } else {
-  const session = load(shortPath)
+  const session = collectSession(readLogText(shortInput.path))
   const cell = runCell(session, CELL)
   const base = baselineOf(session)
-  check('T1 短会话 0.5/chain1 逐轮均非 core 死 schema ≤ 5%', cell.meanDeadNonCoreRatio <= SHORT_DEAD_CEILING,
-    `mean=${(cell.meanDeadNonCoreRatio * 100).toFixed(2)}% requests=${cell.requests}`)
-  check('T2 短会话 清理后逐轮均严格低于不清理基线', cell.meanDeadNonCoreRatio < base.meanDeadNonCoreRatio,
+  if (shortInput.mode === 'full') {
+    check('T1 短会话 0.5/chain1 逐轮均非 core 死 schema ≤ 5%', cell.meanDeadNonCoreRatio <= 0.05,
+      `mean=${(cell.meanDeadNonCoreRatio * 100).toFixed(2)}% requests=${cell.requests}`)
+  } else {
+    console.log(`NOTE  短会话走最小样本（前 ${cell.requests} 条 header），≤5% 是全量属性，样本只断言清理有效`)
+  }
+  check(shortInput.mode === 'full' ? 'T2 短会话 清理后逐轮均严格低于不清理基线' : 'S1 短样本 清理后逐轮均严格低于不清理基线',
+    cell.meanDeadNonCoreRatio < base.meanDeadNonCoreRatio,
     `clean=${(cell.meanDeadNonCoreRatio * 100).toFixed(2)}% baseline=${(base.meanDeadNonCoreRatio * 100).toFixed(2)}%`)
 }
 
-if (!existsSync(giantPath)) {
-  console.log(`SKIP  巨会话日志不存在：${giantPath}（设 DSH_MATRIX_GIANT_SESSION 可指定）`)
+if (!giantInput) {
+  console.log(`SKIP  巨会话输入不存在（env 与 fixtures 都找不到）`)
 } else {
-  const session = load(giantPath)
+  const session = collectSession(readLogText(giantInput.path))
   const cell = runCell(session, CELL)
   const base = baselineOf(session)
-  check('T3 巨会话 0.5/chain1 逐轮均非 core 死 schema ≤ 20%（已发布 19.80%，5% 结构性不可达）', cell.meanDeadNonCoreRatio <= GIANT_DEAD_CEILING,
-    `mean=${(cell.meanDeadNonCoreRatio * 100).toFixed(2)}% requests=${cell.requests}`)
-  check('T4 巨会话 清理后逐轮均严格低于不清理基线', cell.meanDeadNonCoreRatio < base.meanDeadNonCoreRatio,
+  if (giantInput.mode === 'full') {
+    check('T3 巨会话 0.5/chain1 逐轮均非 core 死 schema ≤ 20%', cell.meanDeadNonCoreRatio <= 0.20,
+      `mean=${(cell.meanDeadNonCoreRatio * 100).toFixed(2)}% requests=${cell.requests}`)
+  } else {
+    check('S2 巨样本 逐轮均非 core 死 schema ≤ 20%', cell.meanDeadNonCoreRatio <= 0.20,
+      `mean=${(cell.meanDeadNonCoreRatio * 100).toFixed(2)}% requests=${cell.requests}`)
+  }
+  check(giantInput.mode === 'full' ? 'T4 巨会话 清理后逐轮均严格低于不清理基线' : 'S3 巨样本 清理后逐轮均严格低于不清理基线',
+    cell.meanDeadNonCoreRatio < base.meanDeadNonCoreRatio,
     `clean=${(cell.meanDeadNonCoreRatio * 100).toFixed(2)}% baseline=${(base.meanDeadNonCoreRatio * 100).toFixed(2)}%`)
 }
 
@@ -72,4 +90,4 @@ if (failed > 0) {
   console.log(`${failed} 项失败`)
   process.exit(1)
 }
-console.log(`${passed}/${passed + failed} 通过`)
+console.log(`${passed}/${passed + failed} 通过（短=${shortInput ? shortInput.mode : 'SKIP'} 巨=${giantInput ? giantInput.mode : 'SKIP'}）`)

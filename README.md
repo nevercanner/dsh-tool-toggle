@@ -296,6 +296,13 @@ npm run tools:matrix -- --session <会话.zstd 或 .jsonl> [--session <第二个
    207 个工具、下一轮又全部撤掉），那是宿主侧 connect/disconnect，不是本插件能消掉的，
    所以看「逐轮平均」而不是「峰值」。
 
+**验收门槛（CI 守护，`tests/matrix-threshold.test.mjs`）**：两个数字并排写，谁都不是谁的替代——
+
+- **短会话（分母 = 已开启且全程可判定的工具）逐轮均非 core 死 schema ≤ 5%**：任务书硬指标。
+- **巨会话（分母含「本轮新接入、尚未可判定」的工具，见口径 4）逐轮均 ≤ 20%**：已发布值 19.80% + 余量的回归门槛，**不是硬指标**——巨会话的 5% 在这个分母口径下结构性不可达。
+
+完整会话由 `DSH_MATRIX_SHORT_SESSION` / `DSH_MATRIX_GIANT_SESSION` 指定；找不到时退回仓库自带最小样本（`tests/fixtures/matrix-*-sample.jsonl`，各前 3 条 header），样本模式只断言「清理有效（严格低于基线）」——≤5% 是全量会话属性，3-header 样本撑不起这个数。样本也不在才 SKIP。
+
 关键结论：**默认 `dropThreshold: 0.3` 在「工具池大且调用稀疏」的会话上到不了 ≤5%**
 （短会话 66.67%），把默认提到 **0.5** 才收敛到 0%；巨型会话的 `0.3` 已经到 0%（末轮），
 逐轮平均 20–29% 主要来自「本轮新接入、还没被调用」的工具。`chainTurns` 的作用随阈值升高而缩小：
@@ -324,5 +331,16 @@ npm run verify                                  # check + test
 `scripts/tsc.mjs`（依次尝试 `DSH_CHECKOUT` / 本地 `node_modules` / `~/.dsh/npm-cache/_npx` / PATH），
 所以只有运行时 asar 的机器也能编译。Windows 上没有可用 bash（例如 WSL 未装发行版）时用
 `npm run build:node`（等价 `node scripts/tsc.mjs -p tsconfig.json`），不经过 bash。
+
+### 发布（本机专用坑：gh-proxy 镜像 push）
+
+git remote 是 `gh-proxy.com` 镜像，凭证 helper 没配（`credential.https://gh-proxy.com.provider=generic`
+但无 helper），直接 `git push` 卡在 `could not read Username`。解法：`GIT_ASKPASS` 指向一个调
+`gh auth token` 的 `.cmd`，push 时带 `GIT_TERMINAL_PROMPT=0` 并清掉空的 credential helper：
+
+```bat
+GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=D:\dsh-plugins\_gh-askpass.cmd git -c credential.helper= push origin main vX.Y.Z
+```
+
 `src/types/cordis.d.ts` 提供了 `@deepseek-ai/cordis`
 的 ambient 声明，让 `check` 在缺少 cordis 类型包时仍能给出真实结论。

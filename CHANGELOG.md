@@ -1,3 +1,15 @@
+## [0.5.2] - 2026-12-09
+
+### 补证：门槛的存放处与可回归性（`tests/fixtures/` 样本 + README 验收口径）
+
+- 病灶一：巨会话门槛 20% 的理由只写在测试注释和 CHANGELOG 里，README 的「验收口径」没有——下一份交接读到「死 schema ≤5%」和「巨会话门槛 20%」会以为是两个指标。
+- 病灶二：SKIP 在 CI 里等于门槛不存在——env 没配 `DSH_MATRIX_*` 时 T1/T3 永远 SKIP。
+- 病灶三：T1 红灯证据只在会话里跑过，没进版本历史；测试计数 178 → 182 也没写差量归因。
+- 改法：README 验收口径补两行并排（短会话 ≤5% 是任务书硬指标；巨会话 ≤20% 是「已发布值 + 余量」的回归门槛，分母含本轮新接入工具，5% 结构性不可达）；`tests/fixtures/matrix-{short,giant}-sample.jsonl`（各前 3 条 header）让样本模式在无外部日志时断言「清理有效（严格低于基线）」——≤5% 是全量会话属性，3-header 样本实测 9.52%，样本不背这个数；v0.5.1 条目补上 T1 红灯原文与 178 → 182 归因；README 发布节记 gh-proxy push 的 `GIT_ASKPASS` 解法。
+- 测试：全量 182 条（8 套件，本机完整模式 4 条；无外部日志时样本模式 3 条），`npm run check` 干净。
+
+## [0.5.1] - 2026-12-09
+
 # Changelog
 
 本仓库遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [SemVer](https://semver.org/lang/zh-CN/)。
@@ -42,14 +54,13 @@
    所以看「逐轮平均」而不是「峰值」。
 
 
-## [Unreleased]
-
 ### 新增：2×2 硬指标门槛（`tests/matrix-threshold.test.mjs`）
 
 - 病灶：八列数字只写进了 CHANGELOG 和 Release notes，没有任何断言守护——以后有人改 `dropThreshold` / `chainTurns` / `planCleanup`，死 schema 逐轮均会漂而 `npm test` 仍然全绿，「硬指标 ≤5%」名存实亡。
 - 改法：新测试用两份真实会话（短 `session-b96620b1`、巨 `session-38b959e6`，路径可用 `DSH_MATRIX_SHORT_SESSION` / `DSH_MATRIX_GIANT_SESSION` 覆盖，找不到则 SKIP，与 R6 同款策略）跑 `runCell(0.5 / chain 1)`，断言：短会话逐轮均非 core 死 schema ≤ 5%（实测 2.60%）、巨会话 ≤ 20%（实测 19.80%——巨会话 5% 是结构性不可达：分母里含「本轮新接入、还没被调用」的工具，见 README 口径 4）、两份都严格低于不清理基线（93.08% / 65.97%）。
-- 验证门槛真的咬人：临时把短会话门槛压到 2%，T1 红（mean=2.60% > 2%），恢复 5% 后 4/4 绿。
-- 测试：全量 182 条（8 套件），`npm run check` 干净。
+- 验证门槛真的咬人（证据随版本走，不留在会话里）：临时把短会话门槛压到 2% → T1 红在 `mean=2.60% > 2%`，恢复 5% → 4/4 绿。
+- 测试计数 178 → 182：新增 4 条为 `tests/matrix-threshold.test.mjs` 的 T1–T4；`npm run check` 干净。
+- 样本兜底：完整会话由 `DSH_MATRIX_SHORT_SESSION` / `DSH_MATRIX_GIANT_SESSION` 指定；找不到退回 `tests/fixtures/matrix-*-sample.jsonl`（各前 3 条 header），样本模式只断言「清理有效」——≤5% 是全量会话属性，3-header 样本撑不起这个数（实测样本逐轮均 9.52%）。
 
 
 ### 修复：游标初值 `0` → `-1`，`seq=0` 事件不再被静默跳过
