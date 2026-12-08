@@ -130,6 +130,11 @@ function makeHost() {
   const viewCalls = (after.viewCalls ?? 0) - (before.viewCalls ?? 0)
   check('H3 43 次 tools/change 不触发 43 次重建', (after.rebuilt ?? 0) - (before.rebuilt ?? 0) <= 2, `rebuilt=${(after.rebuilt ?? 0) - (before.rebuilt ?? 0)}`)
   check('H5 冲刷次数与事件数解耦：flushes ≤ 3 且 viewCalls = 2 × flushes', flushes <= 3 && viewCalls === flushes * 2, `events=${(after.changeEvents ?? 0) - (before.changeEvents ?? 0)} flushes=${flushes} viewCalls=${viewCalls}`)
+  // H3b：这一轮里冲刷窗口内只发生了我们自己的 restrict() 回声 —— 补跑照常发生，
+  // 但 realEventsDuringSync 必须是 0，否则「真实事件」这个口径就被自激污染了。
+  const realDuringSync = (after.realEventsDuringSync ?? 0) - (before.realEventsDuringSync ?? 0)
+  const replays = (after.dirtyReplays ?? 0) - (before.dirtyReplays ?? 0)
+  check('H3b 纯自激场景：有补跑（dirtyReplays≥1）但窗口内真实事件为 0', replays >= 1 && realDuringSync === 0, `dirtyReplays=${replays} realEventsDuringSync=${realDuringSync}`)
   check('H1b 基线 allow 仍保留 core 4 个 + 自带开关工具', ['read', 'edit', 'todo_write', 'skill', 'tool_permission'].every((name) => baselineAllow.includes(name)), baselineAllow.join(','))
 }
 
@@ -154,6 +159,8 @@ function makeHost() {
   await tick()
 
   const allow = host.allows.get('c') ?? []
+  const caught = host.stats()
+  check('H4b 窗口内的真实事件被记为 realEventsDuringSync（与自激回声可区分）', (caught.realEventsDuringSync ?? 0) >= 1 && (caught.dirtyReplays ?? 0) >= 1, `realEventsDuringSync=${caught.realEventsDuringSync} dirtyReplays=${caught.dirtyReplays}`)
   check('H4 冲刷窗口内到达的真实事件补一轮，新工具仍被注入（不静默吞掉）', allow.includes('late_arrival') && allow.includes('trigger_tool'), allow.filter((n) => n.startsWith('late') || n.startsWith('trigger')).join(','))
 }
 
