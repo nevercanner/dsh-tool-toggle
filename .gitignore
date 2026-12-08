@@ -9,3 +9,6 @@ node_modules/
 diagnostics/
 # 宿主源码提取/探针（一次性排查用）
 _diag/
+
+# Windows 保留设备名，gh 凭据提示残留，永不入库
+CON

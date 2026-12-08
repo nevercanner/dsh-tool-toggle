@@ -53,7 +53,7 @@ diagnostics:                                    # 诊断埋点（阶段一，默
 cleanup:                                        # 每轮强制清理（阶段二）
   enabled: true                                 # 关掉就退回「模型自主开关」
   lookbackTurns: 5                              # 打分的时间衰减窗口（轮）
-  dropThreshold: 0.35                           # 低于该分即卸载（0~1）
+  dropThreshold: 0.3                            # 低于该分即卸载（0~1）
   protect: []                                   # 永不清理的工具/分组（等价 pin）
   protectCore: true                             # true = coreTools 永远免清理
 ```
