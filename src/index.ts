@@ -39,7 +39,8 @@ const ALWAYS_VISIBLE = new Set(['run_code'])
  * 同时不进清理候选、不进死 schema 的分母 —— 它们是基础设施，
  * 不是「模型可能用到的工具」，算进去只会让指标失真。
  */
-export const SELF_TOOLS: readonly string[] = ['tool_permission', 'tool_toggle']
+export { SELF_TOOLS } from './constants.js'
+import { SELF_TOOLS } from './constants.js'
 
 /** 默认核心工具：不确定就留空的分类，工具名写全名 */
 export const Config = z.object({
