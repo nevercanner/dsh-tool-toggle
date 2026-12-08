@@ -158,9 +158,12 @@ function makeHost(options = {}) {
     reasonOf(planCleanup({ ...base, protectCore: true }), 'edit') === 'core')
   // 默认 protectCore:false：没在用的 core 照样清（否则死 schema 结构性超标）
   const droppedCore = CORE.filter((name) => planCleanup(base).drop.includes(name))
-  check('A2b 默认配置下没在用的 core 会被清（coreGrace 只救有信号的）',
+  // 「被清」的判据必须是**本轮无调用且无词面命中**：base.usage 只有 ops_bash，
+  // query「帮我看一下这个文件」里的「文件」让 read/write 拿到词面分，
+  // 所以被清的是 edit 这类既没调用、词面也没落的 core。
+  check('A2b 默认配置下没在用的 core 会被清（判据：本轮无调用且无词面命中）',
     droppedCore.length > 0,
-    `被清的 core=${droppedCore.join(',') || '无'}；本轮在用 ops_bash 保留` )
+    `被清的 core=${droppedCore.join(',') || '无'}（本轮在用 ops_bash 保留，read/write 有词面分也保留）`)
   check('A3 无调用 + 无相关 → stale 卸掉', first.drop.includes('workflow'), first.drop.join(','))
   check('A4 本轮在用（turn 3 调过）→ 保留', !first.drop.includes('ops_bash'))
 
@@ -260,6 +263,9 @@ function makeHost(options = {}) {
   const allow = host.allows.get('a5') ?? []
   check("D4 描述取不到时仍按「只有名字」打分", !allow.includes('workflow') && allow.includes('ops_bash'), allow.join(','))
   check('D5 描述取不到不产生 cleanup failed', !host.warns.some((m) => m.includes('cleanup failed')))
+  check('D5b 描述取不到的降级要留 warn（不静默变激进）',
+    host.warns.some((m) => m.includes('schemas() failed in cleanup, falling back to name-only matching')),
+    host.warns.join(' | '))
 }
 
 // ── E. 关闭清理 = 旧行为 ────────────────────────────────────────────
@@ -357,6 +363,23 @@ function makeHost(options = {}) {
   console.log(`\n  清理前：${FIXTURE_TOOLS.length} 工具 / ${beforeTokens} token，死 ${deadBefore.length} 个 / ${deadBeforeTokens} token = ${((deadBeforeTokens / Math.max(1, beforeTokens)) * 100).toFixed(2)}%`)
   console.log(`  清理后（默认配置）：${enabled.length} 工具 / ${main.total} token，死 ${main.dead.length} 个 = ${(main.ratio * 100).toFixed(2)}%（阈值 5%；参考基线 11k）`)
   console.log(`  下降：${(((beforeTokens - main.total) / Math.max(1, beforeTokens)) * 100).toFixed(1)}% token`)
+}
+
+// ── G. session.log 裁剪的交叉校验（防御性，不依赖宿主永远 append-only） ──
+{
+  const host = makeHost({ log: logOf([{ turn: 1, name: 'ops_bash' }]) })
+  const agent = host.ensureAgent('a6')
+  await host.emit('agent/created', { agent })
+  await host.emit('agent/pre-step', { agent, turn: 2, step: 1 })
+  // 模拟「定长缓冲」：log 被截短，尾部 seq 小于已记录的游标
+  agent.session.log = [{ type: 'tool/call', seq: 0, data: { turn: 1, callId: 'c1', name: 'ops_bash' } }]
+  await host.emit('agent/pre-step', { agent, turn: 3, step: 1 })
+  check('G1 检测到 log 变短时打一条 warn 并重置游标（不抛）',
+    host.warns.some((m) => m.includes('session.log shrank')),
+    host.warns.join(' | '))
+  check('G2 裁剪后仍完成本轮清理（fail-open 照常）',
+    host.infos.some((m) => m.includes('cleanup turn=3')),
+    host.infos.join(' | '))
 }
 
 // ── 汇总 ────────────────────────────────────────────────────────────

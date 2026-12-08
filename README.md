@@ -135,6 +135,18 @@ v0.3 把两个默认值一起改掉，硬指标直接在默认配置下成立：
 本轮 query 里出现相关词、或 `lookbackTurns` 内调用过一次，就不会被摘。真正一次没用过的才清。
 想要「核心工具永远在请求里」的老行为，把 `protectCore` 设回 `true` 并自行加长 `coreTools` 即可，代价见上表第二行。
 
+**`coreTools` 不等于「永不卸载」**：`coreTools` 只是「默认就放行的候选」+ `coreGrace` 宽松阈值。
+一个 core 工具如果连续超过 `lookbackTurns` 轮没被调用、且本轮 query 也没有任何词面命中，
+它会被清理掉（这是死 schema ≤5% 的前提：短会话里用不到的基础工具不该每轮付 schema）。
+**要让某个工具永不卸载，用 `cleanup.protect`（走 `pinned` 规则，优先级高于分数、不受 `coreGrace` 影响）**：
+
+```yaml
+cleanup:
+  protect: [read]        # 无条件保留，直到 reset
+```
+
+运行期也可以用 `tool_permission` 的 `action:"on", scope:"session"`：会话级开启会自动进 `pinned`。
+
 ## 兼容
 
 `tool_toggle` 仍然可用，是 `tool_permission` 的别名（同一实现）。旧调用 `{action:"on", group:"web"}` 现在默认按**本轮**生效；要维持旧的常驻行为，显式传 `scope:"session"`。

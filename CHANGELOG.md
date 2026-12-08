@@ -4,6 +4,19 @@
 
 ## [Unreleased]
 
+### 阶段二补强：长会话可观测性与降级可见性
+
+- `readHistory()` 新增 `session.log` 裁剪交叉校验：宿主 `Session.log` 目前是 append-only 私有数组
+  （`dsh-session/lib/index.js:1401` 的 `log = []`、`:1489` 的 `this.log.push(...)`，全库无 splice/pop/trim），
+  但若未来换成定长缓冲，尾部 seq 会小于已记游标 → 此时打
+  `dsh-tool-toggle: session.log shrank (cursor=… tail=…), assuming a trimmed buffer; resetting cursor and rescanning`
+  并重置游标重扫，避免「已发出未回」的调用被漏扫（pending 依赖它）。
+- `runCleanup` 里 `tools.schemas()` 抛错时不再静默降级：打
+  `dsh-tool-toggle: schemas() failed in cleanup, falling back to name-only matching: …`，
+  保持 fail-open（照常清理、不打断回合），但让「只剩名字匹配 → 清理偏激进」这件事可见。
+- README 补充 `coreTools` 与 `cleanup.protect` 的语义差别：前者受 `coreGrace` 宽松阈值约束、长期不用仍会被清，
+  后者走 `pinned` 规则永不卸载。
+
 ### 阶段二修正：默认配置直接达标（死 schema 0.00%）
 
 - **默认值调整（破坏性默认变更）**：`coreTools` 从 12 个收紧到 4 个（`read / edit / todo_write / skill`），
