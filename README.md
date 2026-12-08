@@ -314,6 +314,7 @@ node tests/cleanup.test.mjs                     # 48 项断言（清理纯函数
 node tests/history.test.mjs                     # 30 项断言（未回调用驻留期：到达/重写/过期/幂等/接线 + chain 等效性）
 node tests/expiry.test.mjs                       # 14 项断言（调用级临时令牌：同轮不启停/K 轮稳定/callId 生命周期/孤儿忽略）
 node tests/cleanup-matrix.test.mjs                # 7 项断言（2×2 矩阵脚本：确定性 / chain 子集 / 部分 header / 多帧 zstd）
+node tests/matrix-threshold.test.mjs           # 4 项断言（2×2 硬指标门槛：短会话逐轮均 ≤5% / 巨会话 ≤20% / 两份都严格低于基线；样本不存在则 SKIP）
 node scripts/cleanup-projection.mjs             # 真实会话复跑对比（读阶段一的 JSONL）
 npm run check                                   # tsc --noEmit（无 checkout 时自动找 npx 缓存里的 tsc）
 npm run verify                                  # check + test

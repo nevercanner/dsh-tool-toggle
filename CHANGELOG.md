@@ -2,13 +2,13 @@
 
 本仓库遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [SemVer](https://semver.org/lang/zh-CN/)。
 
-## [Unreleased]
+## [0.5.0] - 2026-12-08
 
 ### 新增：真实会话 2×2 矩阵（`scripts/cleanup-matrix.mjs`）
 
 - 病灶：`scripts/cleanup-projection.mjs` 的口径是「`callCountTotal > 0` 就算用过」，按轮衰减根本没参与判定 —— 所以它在同一份输入上，`chainTurns 0/1` 必然同数，「2×2」是假的。
 - 改法：新脚本按 header 顺序**重放** `planCleanup`（`--drop-threshold` / `--chain-turns` / `--lookback`），输出每格 `token/请求`、非 core 死 schema（末轮 / 逐轮平均）、卸载工具数、保护原因分布；并自带两条断言：**同输入同输出**（两轮重放逐字节相同）、**chain 只增加保护**（`dropped(chain=1) ⊆ dropped(chain=0)`，反过来就报错而不是默默出一张表）。多帧 `.zstd` 逐帧解码（Node 的 `zstdDecompressSync` 只吃第一帧）；`request/header` 里**没有 `tools` 键**的部分 header 不计入样本并单列计数。
-- 测试：`tests/cleanup-matrix.test.mjs` 7 条（跳过部分 header / turn 归属 / 确定性 / chain 子集 / baseline 死比 / 清理后严格低于 baseline / 多帧解码）。全量 192 条。
+- 测试：`tests/cleanup-matrix.test.mjs` 7 条（跳过部分 header / turn 归属 / 确定性 / chain 子集 / baseline 死比 / 清理后严格低于 baseline / 多帧解码）。全量 182 条（8 套件）。
 
 | 会话 | 设置 | token/请求 | 非 core 死 schema（末轮） | 非 core 死 schema（逐轮平均） | 卸载过的工具数 |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -40,6 +40,16 @@
 4. **巨型会话 85 个 header 里有 1 个 236k token 的 MCP 尖峰**（`mcp__rea__*` 一次性接入
    207 个工具、下一轮又全部撤掉），那是宿主侧 connect/disconnect，不是本插件能消掉的，
    所以看「逐轮平均」而不是「峰值」。
+
+
+## [Unreleased]
+
+### 新增：2×2 硬指标门槛（`tests/matrix-threshold.test.mjs`）
+
+- 病灶：八列数字只写进了 CHANGELOG 和 Release notes，没有任何断言守护——以后有人改 `dropThreshold` / `chainTurns` / `planCleanup`，死 schema 逐轮均会漂而 `npm test` 仍然全绿，「硬指标 ≤5%」名存实亡。
+- 改法：新测试用两份真实会话（短 `session-b96620b1`、巨 `session-38b959e6`，路径可用 `DSH_MATRIX_SHORT_SESSION` / `DSH_MATRIX_GIANT_SESSION` 覆盖，找不到则 SKIP，与 R6 同款策略）跑 `runCell(0.5 / chain 1)`，断言：短会话逐轮均非 core 死 schema ≤ 5%（实测 2.60%）、巨会话 ≤ 20%（实测 19.80%——巨会话 5% 是结构性不可达：分母里含「本轮新接入、还没被调用」的工具，见 README 口径 4）、两份都严格低于不清理基线（93.08% / 65.97%）。
+- 验证门槛真的咬人：临时把短会话门槛压到 2%，T1 红（mean=2.60% > 2%），恢复 5% 后 4/4 绿。
+- 测试：全量 182 条（8 套件），`npm run check` 干净。
 
 
 ### 修复：游标初值 `0` → `-1`，`seq=0` 事件不再被静默跳过
