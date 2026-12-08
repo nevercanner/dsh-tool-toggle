@@ -31,10 +31,16 @@ const CATALOG = [
 const logOf = (calls, results = []) => {
   const events = []
   let seq = 0
+  let index = 0
   for (const call of calls) {
-    events.push({ type: 'tool/call', seq: seq++, data: { turn: call.turn, step: 1, callId: call.callId ?? `${call.name}-${seq}`, name: call.name, arguments: '{}' } })
+    // callId 必须在 call 与 result 上取同一个值。早先两处各取一次 `seq++` 之后的编号，
+    // 于是 call 拿到 `X-1`、result 拿到 `X-2` —— 永远配不上对，每个调用都被当成「未回」。
+    // 后果：装配级断言全部建立在「所有工具都在飞」的假前提上（pending 全命中 → 永不清理），
+    // 「未回调用」这条保护规则从来没被真正验证过；修好以后 34 条原断言仍全绿。
+    const callId = call.callId ?? `call-${index++}`
+    events.push({ type: 'tool/call', seq: seq++, data: { turn: call.turn, step: 1, callId, name: call.name, arguments: '{}' } })
     if (call.answered !== false) {
-      events.push({ type: 'tool/result', seq: seq++, data: { callId: call.callId ?? `${call.name}-${seq}`, message: { role: 'tool', content: 'ok' } } })
+      events.push({ type: 'tool/result', seq: seq++, data: { callId, message: { role: 'tool', content: 'ok' } } })
     }
   }
   for (const result of results) events.push({ type: 'tool/result', seq: seq++, data: { callId: result, message: { role: 'tool', content: 'ok' } } })
@@ -347,9 +353,18 @@ function makeHost(options = {}) {
     `${((deadNonCoreTokens / Math.max(1, main.total)) * 100).toFixed(2)}% = ${deadNonCoreTokens}/${main.total} token`)
   const usedCore = CALLED_NAMES.filter((name) => CORE_F.includes(name))
   const keptCore = usedCore.filter((name) => main.real.includes(name))
-  check('F2 用过的 core 一个都没被误杀（关得更准而不是更狠）',
-    keptCore.length === usedCore.length,
-    `${keptCore.length}/${usedCore.length}：${keptCore.join(',')}`)
+  // chain 收窄到「上一轮」之后，core 的保护来源要拆开看（fixture：清理在 turn 6）：
+  //   age 1（上一轮用过，callTurn 5）→ 仍在 chain 里，按 chain 保留（coreGrace 只在出链后才兜底）；
+  //   age 5（5 轮前用过，callTurn 1）→ 0.5×(1−5/6)=0.0833 < 0.15 且已出链 → stale 清。
+  // 旧的一条 4/4 断言实际编码的是「全历史 chain 永久免死」，与 protectCore:false 的设计相反。
+  const recentCore = ['todo_write', 'skill']
+  const staleCore = ['read']
+  check('F2a 上一轮用过的 core 不被误杀（仍在 chain 窗口内，按 chain 保留）',
+    recentCore.every((name) => keptCore.includes(name)),
+    `留存=${keptCore.join(',')} / 全 core=${usedCore.join(',')}`)
+  check('F2b 5 轮前用过、已出链的 core 被清（chain 不再永久免死）',
+    staleCore.every((name) => !main.real.includes(name)),
+    `被清=${staleCore.filter((name) => !main.real.includes(name)).join(',') || '无'} / 仍在=${staleCore.filter((name) => main.real.includes(name)).join(',') || '无'}`)
 
   // 对照：protectCore:true（core 全常开）—— 死 schema 结构性偏高，如实列出这个取舍
   const LEGACY_CORE = ['read', 'write', 'edit', 'ops_read_files', 'ops_grep', 'ops_glob', 'ops_bash', 'ops_inspect_local_file', 'todo_write', 'working_directory', 'skill', 'ask_user_question']
@@ -382,6 +397,26 @@ function makeHost(options = {}) {
     host.infos.join(' | '))
 }
 
+// ── G'. 未回调用：驻留期内受保护，超过驻留期必须真的过期 ──────────
+// 这是 pendingExpiry 的装配级证据：`payload.turn` 真的一路传到 `collectHistory`，
+// 配置也真的被读到了 —— 纯函数单测盖不到这一段接线。
+{
+  const log = logOf([{ turn: 1, name: 'workflow', answered: false }])
+  const host = makeHost({
+    log,
+    cleanup: { enabled: true, lookbackTurns: 5, dropThreshold: 0.3, protect: [], pendingExpiryTurns: 2 },
+  })
+  const agent = host.ensureAgent('a7')
+  await host.emit('agent/created', { agent })
+  await host.emit('agent/pre-step', { agent, turn: 1, step: 1 })
+  check('G3 驻留期内（发出轮）不打过期日志',
+    !host.infos.some((message) => message.includes('inflight expired')),
+    host.infos.join(' | '))
+  await host.emit('agent/pre-step', { agent, turn: 3, step: 1 })
+  check('G4 超过驻留期仍未回 → 打 inflight expired 并带上工具名',
+    host.infos.some((message) => message.includes('inflight expired turn=3') && message.includes('workflow')),
+    host.infos.join(' | '))
+}
 // ── 汇总 ────────────────────────────────────────────────────────────
 const failed = results.filter((r) => !r.ok)
 for (const r of results) console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? ` — ${r.extra}` : ''}`)

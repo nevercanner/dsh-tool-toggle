@@ -57,6 +57,7 @@ cleanup:                                        # 每轮强制清理（阶段二
   protect: []                                   # 永不清理的工具/分组（等价 pin）
   protectCore: false                            # 默认 false：没在用的 core 也会被清
   coreGrace: 0.5                                # core 的宽松阈值乘子（0.5 = 只需一半分数就留）
+  pendingExpiryTurns: 2                         # 未回调用的驻留期（轮）；超期撤销 inflight 保护，0 = 永不回收
 ```
 
 ### 会话中途接入的工具（`tools/change` 同步）
@@ -144,7 +145,9 @@ header 早于首个 `turn/start` 时取首轮编号并打 `header-before-first-t
 `callsSample`（前 3 行给全量，供 `expiry` 单测直接复用）里 `resultSeq` 记**首次**结果到达的
 `seq`，`rewriteSeq` 记同一 `callId` 被上下文折叠重写后的 `seq`；尾部汇总给三行配对健康度：
 `resultDuplicates`（折叠重写对数）、`orphanResults`（result 的 call 不在本会话，fork 跨会话）、
-`callsWithoutResult`（发出未回）。本机 51 轮会话实测：13 条 header、`118,474` token、
+`callsWithoutResult`（发出未回）。消费方是清理的驻留期判定：`callsSample.turn` 与 `agent/pre-step`
+的 `payload.turn` 是同一套编号（R7 断言），单测能直接拿它构造「发出轮 / 下一轮 / 过期轮」，不需要换算。
+本机 51 轮会话实测：13 条 header、`118,474` token、
 死 schema `17/32 = 54.27%`、`resultDuplicates=6 orphanResults=0 callsWithoutResult=0`。
 
 ## 每轮强制清理（`cleanup`）
@@ -165,7 +168,14 @@ header 早于首个 `turn/start` 时取首轮编号并打 `header-before-first-t
 2. `pinned`：`cleanup.protect` 配置 + 会话里 `{action:"on", scope:"session"}` 打开的工具
 3. `explicit`：本轮 query 里点名要用的工具
 4. `inflight`：已发出 `tool/call`、结果还没回来的工具
-5. `chain`：本轮已经调用过的工具链（同一轮内不拆断）
+5. `chain`：上一轮调用过的工具（`turn - callTurn <= 1`）—— 清理跑在本轮第一个 step，本轮的调用还没发生，「同一轮内不拆断」物理上做不到
+
+`inflight` 有驻留期（`pendingExpiryTurns`，默认 2 轮）：`tool/call` 有、`tool/result` 永远没有时
+（回合被中断、agent 被 kill、落盘截断），旧实现里那条记录再也清不掉 —— 这个工具被 `inflight`
+**永久** pin 住，此后每轮都卸不掉，而且指标上看不出来（它每轮都算「在用」，死 schema 占比反而变小）。
+驻留期 = 发出轮 + 下一轮仍按在飞处理，超过就退出保护、交回打分判定（`usage` 的时间衰减照旧兜底），
+并打一条 `dsh-tool-toggle: inflight expired turn=… count=… names=…` 让这次撤销可见。
+`pendingExpiryTurns: 0` 回到旧行为（永不回收）。
 
 纯函数、确定性：`src/cleanup.ts` 的 `planCleanup()` 不读 wall clock、不用随机数，同样输入必然同样输出。
 清理失败 **fail-open**：`ctx.logger.warn('dsh-tool-toggle: cleanup failed, keeping tool set unchanged: …')`，
@@ -206,7 +216,8 @@ cleanup:
 ```bash
 DSH_CHECKOUT=<checkout> bash scripts/build.sh   # tsc 编译 src → lib
 node tests/gate.test.mjs                        # 44 项断言（开关/门禁）
-node tests/cleanup.test.mjs                     # 31 项断言（清理纯函数 + 保护规则 + fail-open + fixture 硬指标）
+node tests/cleanup.test.mjs                     # 37 项断言（清理纯函数 + 保护规则 + fail-open + fixture 硬指标）
+node tests/history.test.mjs                     # 23 项断言（未回调用驻留期：到达/重写/过期/幂等/接线）
 node scripts/cleanup-projection.mjs             # 真实会话复跑对比（读阶段一的 JSONL）
 npm run check                                   # tsc --noEmit（无 checkout 时自动找 npx 缓存里的 tsc）
 npm run verify                                  # check + test
@@ -214,5 +225,7 @@ npm run verify                                  # check + test
 
 `scripts/build.sh` 在找不到 `$CHECKOUT/node_modules/.bin/tsc` 时会自动退到
 `scripts/tsc.mjs`（依次尝试 `DSH_CHECKOUT` / 本地 `node_modules` / `~/.dsh/npm-cache/_npx` / PATH），
-所以只有运行时 asar 的机器也能编译；`src/types/cordis.d.ts` 提供了 `@deepseek-ai/cordis`
+所以只有运行时 asar 的机器也能编译。Windows 上没有可用 bash（例如 WSL 未装发行版）时用
+`npm run build:node`（等价 `node scripts/tsc.mjs -p tsconfig.json`），不经过 bash。
+`src/types/cordis.d.ts` 提供了 `@deepseek-ai/cordis`
 的 ambient 声明，让 `check` 在缺少 cordis 类型包时仍能给出真实结论。

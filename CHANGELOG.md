@@ -4,6 +4,36 @@
 
 ## [Unreleased]
 
+### 变更：`chain` 收窄到「上一轮」（过期保护不再被全历史 chain 吃掉）
+
+- 病灶：`chain` 原本是**全历史**（`callTurn > 0` 即入链）。`pendingExpiryTurns` 让调用在驻留期后从 `pending` 移除，但结果永远不回来的工具随即落进 `chain` 继续 keep —— `drop` 一个工具都没变，过期等于没发生（旧 T7b 之所以绿，是因为它手写 `chain: []`，绕过了生产链路）。
+- 改法：`collectHistory` 的入链条件改成 `turn - callTurn <= chainTurns`（`chainTurns` 默认 1）。清理跑在每轮第一个 `agent/pre-step`，此刻本轮 `tool/call` 尚未发生，「同一轮内不拆断」物理上做不到；`<= 2` 与 `<= 1` 在默认 `lookbackTurns: 5` / `dropThreshold: 0.3` 下无差别（非 core 工具 `0.5 × (1 - age/6) >= 0.3` 即 `age <= 2.4`，age 0/1/2 本来就靠分数留），纯冗余，故取 1。`turn <= 0`（轮次未知）时退回全历史，宁可少删也不误删。
+- 测试：`tests/history.test.mjs` 的 T7b 改喂生产链路（`chain: inflight.chain` / `chain: expired.chain`），旧实现下是红灯、`reason` 从 `inflight` 变 `chain`；新增 T8/T8b/T8c，用 F2 fixture 的轮次实跑核对「`read` 已出链 + 分数 0.0833（阈值 0.15）」与「`todo_write` 仍在链里、按 chain 保留（分数 0.4167 不参与裁定，`coreGrace` 只是出链后的兜底）」。
+- F2 拆分：F2a「上一轮用过的 core 不被误杀」、F2b「5 轮前用过、已出链的 core 被清」—— 不再用一条 4/4 断言编码「用过一次永久免死」。
+
+### 新增：未回调用驻留期（`cleanup.pendingExpiryTurns`）
+
+- 病灶：`tool/call` 有、`tool/result` 永远没有（回合中断、agent 被 kill、落盘截断）时，
+  `opened` 里的记录再也清不掉 → 该工具被 `inflight` **永久** pin 住，此后每轮都卸不掉；
+  而且指标上看不出来，因为它每轮都算「在用」，死 schema 占比反而变小。
+- 改法：新增配置 `cleanup.pendingExpiryTurns`（默认 2 轮，`0` = 旧行为）。驻留期 =「发出轮 + 下一轮」
+  仍按在飞处理，超过就退出保护、交回打分判定（`usage` 的时间衰减照旧兜底），并打
+  `dsh-tool-toggle: inflight expired turn=… count=… names=…` 让撤销可见。
+  轮次不可知（`turn<=0` / `call.turn<=0`）时保守保留，不误杀真的在飞的调用。
+- 编号口径：`tool/call.turn` → `payload.turn` → `lastUsedTurn` 是同一套编号，`state.turns` 不参与
+  消费期判定；fork 会话不重编号（`callsSample.turn` 与 `payload.turn` 同源，R7 直接断言）。
+- 抽出 `src/history.ts`（`collectHistory()` 纯函数 + `textOfEvent()`）；`src/index.ts` 只留
+  log 缩短交叉校验（`session.log shrank`）与 cursor 推进。
+- 验收：新增 `tests/history.test.mjs`（T1–T7b，20/20）；`tests/cleanup.test.mjs` 加 G3/G4 装配级断言
+  （发出轮无 `inflight expired`、过期轮有）；`tests/real-session-baseline.test.mjs` 加 R7/R7b
+  （每个 `callsSample.turn` 都落在 `turn/start` 集合内；`resultSeq` 恒等于该 callId 的最小 result seq
+  且早于 `rewriteSeq`）。`npm test` 全绿（44 / 20 / 36 / 20 / 10 / 19）。
+- 顺手修掉 `tests/cleanup.test.mjs` 的 fixture bug：`logOf` 里 call 用 `${call.name}-${seq}`（`seq++` 之后）、
+  result 用再递增一次的 seq，两边永远配不上对 → 每个调用都被当成「未回」，装配断言此前建立在
+  「全部在飞」的假前提上。
+- 已知未改：`chain` 仍按全历史累积（`callTurn > 0` 即入链，不按轮过滤），用过的工具因此长期免死，
+  时间衰减只对「从没调用过」的工具生效。收窄语义会改变清理结果，留作独立改动。
+
 ### 新增：真实会话基线重建（`npm run tools:baseline`）
 
 - 从落盘会话的 `request/header` 事件重建「当时真正发出的工具定义」基线，输出与

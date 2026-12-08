@@ -9,6 +9,7 @@
  *  - R4 折叠重写（同一 callId 两份 result）→ resultSeq 记首次、rewriteSeq 记二次
  *  - R5 result 的 call 不在本会话（fork 跨会话）→ orphanResults 可见
  *  - R6 真实 51 轮会话（存在才跑）：13 行、6 对重写、0 orphan
+ *  - R7 真实样本的 callsSample 与 turn/start 同源；resultSeq = 首次到达、rewriteSeq = 重写
  */
 import { existsSync, readFileSync } from 'node:fs'
 import { globSync } from 'node:fs'
@@ -113,6 +114,40 @@ const resultEvent = (callId, turn, text = 'ok') => ['tool/result', { message: { 
     check('R6 真实 51 轮会话：13 条 header、turn 全部来自 turn/start', rows.length === 13 && summary.turnSource['turn/start'] === 13, `rows=${rows.length} src=${JSON.stringify(summary.turnSource)}`)
     check('R6b 真实会话：6 对折叠重写、0 orphan、0 未回', summary.resultDuplicates === 6 && summary.orphanResults === 0 && summary.callsWithoutResult === 0, `dup=${summary.resultDuplicates} orphan=${summary.orphanResults} missing=${summary.callsWithoutResult}`)
     check('R6c 真实会话：死 schema 占比落在 50%–60%（阶段一基线口径）', summary.lastHeader.deadRatio > 0.5 && summary.lastHeader.deadRatio < 0.6, `${(summary.lastHeader.deadRatio * 100).toFixed(2)}%`)
+    // R7：`callsSample.turn` 与 `turn/start` 是同一套编号（expiry 单测直接拿它构造 `payload.turn`）
+    // 口径已经写进 `src/history.ts` 的文件注释：fork 会话不重编号，插件自己的轮计数器不参与判定。
+    const full = analyzeSession(events, { sampleRows: 256 })
+    const samples = full.rows.flatMap((row) => row.callsSample ?? [])
+    const turnStarts = new Set(
+      events.filter((event) => event.type === 'turn/start').map((event) => Number(event.data.turn)),
+    )
+    check('R7 真实会话：callsSample.turn 全部来自 turn/start 编号（同源，不重编号）',
+      samples.length > 0 && samples.every((sample) => turnStarts.has(Number(sample.turn))),
+      `samples=${samples.length} turns=${samples.slice(0, 3).map((sample) => sample.turn).join(',')}`)
+
+    // R7b：折叠重写的两个 seq 各自有口——resultSeq 必须是该 callId 的**首次** result seq，
+    // rewriteSeq 是重写那条的 seq。反过来说：拿 rewriteSeq 当「结果到达时刻」会让
+    // `pendingExpiry` 把「结果早到了、只是被裁剪」误判成「结果延迟到达」，移队偏晚。
+    const firstResultSeq = new Map()
+    for (const event of events) {
+      if (event.type !== 'tool/result') continue
+      const callId = String(event.data?.message?.toolCallId ?? event.data?.callId ?? '')
+      if (!callId) continue
+      const seq = Number(event.seq)
+      const known = firstResultSeq.get(callId)
+      if (known === undefined || seq < known) firstResultSeq.set(callId, seq)
+    }
+    // 同一个 call 会出现在多行 callsSample 里（每行样例是「turn ≤ 本行」的累积），
+    // 所以比数量前必须按 callId 去重：13 行会把 6 对重写放大成几十条。
+    const distinct = new Map()
+    for (const sample of samples) if (sample.callId) distinct.set(sample.callId, sample)
+    const rewritten = [...distinct.values()].filter((sample) => sample.rewriteSeq != null)
+    check('R7b 重写样本：resultSeq = 首次到达 seq、rewriteSeq = 重写 seq，且两者同属一个 callId',
+      rewritten.length === summary.resultDuplicates
+        && rewritten.every((sample) => sample.resultSeq < sample.rewriteSeq
+          && sample.resultSeq === firstResultSeq.get(sample.callId)),
+      `rewrites=${rewritten.length} dup=${summary.resultDuplicates} `
+        + `sample=${rewritten.slice(0, 2).map((sample) => `${sample.resultSeq}→${sample.rewriteSeq}`).join(' ')}`)
   }
 }
 
