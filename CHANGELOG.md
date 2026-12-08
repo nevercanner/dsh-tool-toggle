@@ -4,6 +4,21 @@
 
 ## [Unreleased]
 
+### 阶段二修正：默认配置直接达标（死 schema 0.00%）
+
+- **默认值调整（破坏性默认变更）**：`coreTools` 从 12 个收紧到 4 个（`read / edit / todo_write / skill`），
+  `cleanup.protectCore` 从 `true` 改为 **`false`**，新增 `cleanup.coreGrace`（默认 `0.5`）。
+  原因：core 全常开时「本会话用不到的基础工具」是结构性死 schema——实测 fixture 39.87%、真实会话 59.96%，
+  与「关得更准」的目标相悖；旧默认下 ≤5% 只有手工改 `protectCore:false` 才成立，等于硬指标靠调参，
+  不算达标。
+- `planCleanup()` 语义随之细化：`protectCore:true` 时 core 短路豁免（reason `core`）；
+  默认情况 core 不豁免，只按 `dropThreshold × coreGrace` 的宽松阈值判定（保留时 reason `core-grace`），
+  用过一次的 core 在 `lookbackTurns` 窗口内稳留，从没用的才清。
+- fixture 断言改为**按默认配置**验收硬指标（`F1` 死 schema ≤5%，实测 0.00% = 0/357 token），
+  并把旧默认作为对照量化（`F3`：12 core + protectCore:true = 39.87%），`A2b` 断言默认下没在用的 core 会被清。
+- `scripts/cleanup-projection.mjs` 改为对照「v0.3 默认」与「旧默认」两行，真实会话复跑：37,400 → 1,497 token（96.00%），
+  死 schema 96.00% → 0.00%。
+
 ### 阶段二：每轮强制清理（取代「模型自主关闭」）
 
 - 新增 `cleanup` 配置（`enabled` 默认 `true`、`lookbackTurns` 5、`dropThreshold` 0.35、`protect` 空、`protectCore` true），

@@ -17,7 +17,10 @@
 import { readFileSync, existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 
-const DEFAULT_CORE = [
+// v0.3 默认只暴露 4 个最高频工具，其余按需打开
+const DEFAULT_CORE = ['read', 'edit', 'todo_write', 'skill']
+// 对照用：旧默认（12 个 core + protectCore:true）
+const LEGACY_CORE = [
   'read', 'write', 'edit', 'ops_read_files', 'ops_grep', 'ops_glob', 'ops_bash',
   'ops_inspect_local_file', 'todo_write', 'working_directory', 'skill', 'ask_user_question',
 ]
@@ -69,8 +72,12 @@ const deadBefore = all.filter((tool) => !tool.called)
 const used = all.filter((tool) => tool.called)
 
 const coreSet = new Set(DEFAULT_CORE)
-const conservative = all.filter((tool) => tool.called || coreSet.has(tool.name))
-const aggressive = used
+const legacySet = new Set(LEGACY_CORE)
+void coreSet
+// 默认姿态：protectCore:false —— 没被调用的 core 也会被清，留下的只有用过的
+const defaultRun = all.filter((tool) => tool.called)
+// 对照：旧默认的 12 个 core 全常开
+const legacyRun = all.filter((tool) => tool.called || legacySet.has(tool.name))
 
 const report = (label, kept) => {
   const keptTokens = sum(kept)
@@ -87,7 +94,10 @@ const report = (label, kept) => {
   }
 }
 
-const rows = [report('口径 A protectCore=true（推荐）', conservative), report('口径 B protectCore=false（激进）', aggressive)]
+const rows = [
+  report('默认（core 4 + protectCore:false）', defaultRun),
+  report('对照：旧默认（core 12 + protectCore:true）', legacyRun),
+]
 
 console.log(`\n真实会话复跑对比 · ${path}`)
 console.log(`请求 ${requests} 次 · 清理前 ${all.length} 工具 / ${beforeTokens} token（峰值 ${peakTokens}，均值 ${Math.round(sumTokens / Math.max(1, requests))}）`)

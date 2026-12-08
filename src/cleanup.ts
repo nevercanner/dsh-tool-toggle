@@ -61,8 +61,16 @@ export type ToolUsage = {
 export type CleanupInput = {
   /** 当前可注入的工具集合 */
   candidates: ToolCandidate[]
-  /** 核心工具：永不卸载 */
+  /**
+   * 基础工具（原 coreTools）。
+   * `protectCore: true` 时永不卸载；默认 `false` 时**不豁免**清理，
+   * 只享受 `dropThreshold × coreGrace` 的宽松阈值。
+   */
   core: string[]
+  /** 是否让 core 完全豁免清理（默认 false：未使用的 core 也会被清，否则死 schema 结构性超标） */
+  protectCore?: boolean
+  /** core 的宽松阈值乘子（默认 0.5）：core 只需一半分数就留，用过的仍稳留 */
+  coreGrace?: number
   /** 显式 pin：永不卸载（配置里的 cleanup.protect + 运行期 action:"on" scope:"session"） */
   pinned: string[]
   /** 本轮模型明确点名要用的工具 */
@@ -95,6 +103,7 @@ export type CleanupDecision = {
   action: 'keep' | 'drop'
   reason:
     | 'core'
+    | 'core-grace'
     | 'pinned'
     | 'explicit'
     | 'inflight'
@@ -158,7 +167,8 @@ export function planCleanup(input: CleanupInput): CleanupResult {
     // —— 「上一两轮用过」的不会被立刻拆掉，只有连续更久没用才会掉线。
     const score = 0.5 * lexical + 0.5 * recency
 
-    const rule: CleanupDecision['reason'] | undefined = core.has(candidate.name)
+    const isCore = core.has(candidate.name)
+    const rule: CleanupDecision['reason'] | undefined = isCore && input.protectCore === true
       ? 'core'
       : pinned.has(candidate.name)
         ? 'pinned'
@@ -174,14 +184,17 @@ export function planCleanup(input: CleanupInput): CleanupResult {
       decisions.push({ name: candidate.name, score, lexical, recency, action: 'keep', reason: rule })
       continue
     }
-    const relevant = score >= input.dropThreshold
+    // core 不豁免但更宽容：只需一半分数（默认）就能留，用过的更不用说；
+    // 一直没用的 core 照样会被清 —— 这是「默认配置下死 schema ≤5%」的前提。
+    const threshold = isCore ? input.dropThreshold * (input.coreGrace ?? 0.5) : input.dropThreshold
+    const relevant = score >= threshold
     decisions.push({
       name: candidate.name,
       score,
       lexical,
       recency,
       action: relevant ? 'keep' : 'drop',
-      reason: relevant ? 'relevant' : 'stale',
+      reason: relevant ? (isCore ? 'core-grace' : 'relevant') : 'stale',
     })
   }
 

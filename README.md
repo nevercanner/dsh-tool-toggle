@@ -40,7 +40,7 @@ v0.2.0 起这层开关有了「每轮默认」语义：可以让某轮**临时**
 ## 配置
 
 ```yaml
-coreTools: [read, write, edit, ops_bash, ...]   # 每轮永远放行的核心工具
+coreTools: [read, edit, todo_write, skill]      # 默认只放 4 个最高频工具，其余按需打开
 defaultAllow: []                                # 会话默认允许（模式）
 defaultDeny: []                                 # 会话默认禁止（模式），优先于 allow
 turnScoped: true                                # true = 临时开关轮末回收
@@ -55,7 +55,8 @@ cleanup:                                        # 每轮强制清理（阶段二
   lookbackTurns: 5                              # 打分的时间衰减窗口（轮）
   dropThreshold: 0.3                            # 低于该分即卸载（0~1）
   protect: []                                   # 永不清理的工具/分组（等价 pin）
-  protectCore: true                             # true = coreTools 永远免清理
+  protectCore: false                            # 默认 false：没在用的 core 也会被清
+  coreGrace: 0.5                                # core 的宽松阈值乘子（0.5 = 只需一半分数就留）
 ```
 
 ### 诊断埋点（`diagnostics`）
@@ -121,7 +122,18 @@ node scripts/tool-report.mjs --path diagnostics/fixture-tool-usage.jsonl
 集合原样保留，回合照常结束。被卸掉的工具会出现在 `{action:"list"}` 的 `released[]` 里，
 面板据此同步显示为关闭，不会「面板开着、实际没注入」——会话级 `on` 会同时写 `pinned`，下一轮不会被清理打回。
 
-`protectCore: false` 时连没用的核心工具也一起清（fixture 上死 schema 归零），代价是每轮可能少几个常用工具。
+### 默认配置已经达标，不需要额外调参
+
+v0.3 把两个默认值一起改掉，硬指标直接在默认配置下成立：
+
+| 配置 | fixture 死 schema | 真实会话（186 工具） | 说明 |
+| --- | --- | --- | --- |
+| **v0.3 默认**：`coreTools` 4 个 + `protectCore:false` + `coreGrace:0.5` | **0.00%**（0/357 token） | **0.00%**（1,497 token，省 96.00%） | 没在用的 core 也清；用过的 core 靠 `coreGrace` 稳留 |
+| 旧默认：`coreTools` 12 个 + `protectCore:true` | 39.87%（358/898） | 59.96%（3,739 token） | core 全常开，短会话里 6–8 个从没被调用 = 结构性死重 |
+
+`coreGrace` 的作用：core 的判定阈值是 `dropThreshold × coreGrace`（默认 0.15），所以 core 只需很弱的信号就留——
+本轮 query 里出现相关词、或 `lookbackTurns` 内调用过一次，就不会被摘。真正一次没用过的才清。
+想要「核心工具永远在请求里」的老行为，把 `protectCore` 设回 `true` 并自行加长 `coreTools` 即可，代价见上表第二行。
 
 ## 兼容
 

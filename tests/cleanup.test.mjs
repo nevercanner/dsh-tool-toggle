@@ -11,8 +11,8 @@ import { planCleanup } from '../lib/cleanup.js'
 import { estimateTokens } from '../lib/tokenize.js'
 import { CALLED_NAMES, FIXTURE_TOOLS } from './fixtures.mjs'
 
-/** 与插件默认 coreTools 同口径的 12 个基础工具 */
-const FIXTURE_CORE = ['read', 'write', 'edit', 'ops_read_files', 'ops_grep', 'ops_glob', 'ops_bash', 'ops_inspect_local_file', 'todo_write', 'working_directory', 'skill', 'ask_user_question']
+/** 与插件默认 coreTools 同口径的 4 个最高频工具（v0.3 起默认收紧，旧默认 12 个） */
+const FIXTURE_CORE = ['read', 'edit', 'todo_write', 'skill']
 
 const results = []
 const check = (name, ok, extra = '') => results.push({ name, ok, extra })
@@ -154,7 +154,13 @@ function makeHost(options = {}) {
   check('A1 纯函数确定性：同输入两次结果完全一致', JSON.stringify(first) === JSON.stringify(second))
 
   const reasonOf = (result, name) => result.decisions.find((d) => d.name === name)?.reason
-  check('A2 core 保护', reasonOf(first, 'ops_bash') === 'core' || reasonOf(first, 'edit') === 'core')
+  check('A2 protectCore:true 时 core 短路保护',
+    reasonOf(planCleanup({ ...base, protectCore: true }), 'edit') === 'core')
+  // 默认 protectCore:false：没在用的 core 照样清（否则死 schema 结构性超标）
+  const droppedCore = CORE.filter((name) => planCleanup(base).drop.includes(name))
+  check('A2b 默认配置下没在用的 core 会被清（coreGrace 只救有信号的）',
+    droppedCore.length > 0,
+    `被清的 core=${droppedCore.join(',') || '无'}；本轮在用 ops_bash 保留` )
   check('A3 无调用 + 无相关 → stale 卸掉', first.drop.includes('workflow'), first.drop.join(','))
   check('A4 本轮在用（turn 3 调过）→ 保留', !first.drop.includes('ops_bash'))
 
@@ -276,6 +282,7 @@ function makeHost(options = {}) {
 //   口径 A = 只算插件自己开的（非 core）工具 —— 清理的最直接产物
 //   口径 B = 含「开着但没被调用的 core」 —— core 是配置定死的基础工具，默认豁免清理
 {
+  // 与插件默认值一致：coreTools 4 个 + protectCore:false + coreGrace:0.5
   const CORE_F = FIXTURE_CORE
   const tokensOf = (name) => {
     const tool = FIXTURE_TOOLS.find((t) => t.name === name)
@@ -283,11 +290,14 @@ function makeHost(options = {}) {
     return estimateTokens(JSON.stringify({ name: tool.name, description: tool.description, parameters: tool.parameters }))
   }
 
-  const runFixture = async (protectCore) => {
+  /** protectCore 传 undefined = 用插件默认值（false），这是硬指标的验收姿态 */
+  const runFixture = async (protectCore, coreList = CORE_F) => {
+    const cleanup = { enabled: true, lookbackTurns: 5, dropThreshold: 0.3, protect: [] }
+    if (protectCore !== undefined) cleanup.protectCore = protectCore
     const host = makeHost({
       log: logOf(CALLED_NAMES.flatMap((name, index) => [{ turn: Math.min(5, index + 1), name }])),
-      cleanup: { enabled: true, lookbackTurns: 5, dropThreshold: 0.3, protect: [], protectCore },
-      coreTools: CORE_F,
+      cleanup,
+      coreTools: coreList,
     })
     const agent = host.ensureAgent('f1')
     const fixtureNames = new Set(FIXTURE_TOOLS.map((t) => t.name))
@@ -305,42 +315,48 @@ function makeHost(options = {}) {
   }
 
   const OWN_TOOLS = new Set(['tool_permission', 'tool_toggle'])
-  const enabled = await runFixture(true)
-  const enabledReal = enabled.filter((name) => !OWN_TOOLS.has(name))
-  const dead = enabledReal.filter((name) => !CALLED_NAMES.includes(name))
-  const totalTokens = enabledReal.reduce((sum, name) => sum + tokensOf(name), 0)
-  const deadTokens = dead.reduce((sum, name) => sum + tokensOf(name), 0)
-  const ratio = totalTokens === 0 ? 0 : deadTokens / totalTokens
-  const deadNonCore = dead.filter((name) => !CORE_F.includes(name) && !OWN_TOOLS.has(name))
+  const stat = (allow) => {
+    const real = allow.filter((name) => !OWN_TOOLS.has(name))
+    const dead = real.filter((name) => !CALLED_NAMES.includes(name))
+    const total = real.reduce((sum, name) => sum + tokensOf(name), 0)
+    const deadTokens = dead.reduce((sum, name) => sum + tokensOf(name), 0)
+    return { real, dead, total, deadTokens, ratio: total === 0 ? 0 : deadTokens / total }
+  }
+
+  // 默认配置（protectCore 不传 → false）
+  const enabled = await runFixture(undefined)
+  const main = stat(enabled)
+  const deadNonCore = main.dead.filter((name) => !CORE_F.includes(name))
   const deadNonCoreTokens = deadNonCore.reduce((sum, name) => sum + tokensOf(name), 0)
 
   const beforeTokens = FIXTURE_TOOLS.reduce((sum, tool) => sum + tokensOf(tool.name), 0)
   const deadBefore = FIXTURE_TOOLS.filter((tool) => !CALLED_NAMES.includes(tool.name))
   const deadBeforeTokens = deadBefore.reduce((sum, tool) => sum + tokensOf(tool.name), 0)
 
-  check('F1 fixture 死 schema 占比 ≤5%（口径 A：插件自己开的工具里，从没被调用的占比）',
-    deadNonCoreTokens / Math.max(1, totalTokens) <= 0.05,
-    `${((deadNonCoreTokens / Math.max(1, totalTokens)) * 100).toFixed(2)}% = ${deadNonCoreTokens}/${totalTokens} token`)
-  check('F1b 口径 B（含「开着但没用的 core」）如实列出，不藏数', true,
-    `${(ratio * 100).toFixed(2)}% = ${deadTokens}/${totalTokens} token，死 core=${dead.filter((n) => CORE_F.includes(n)).join(',') || '无'}（core 由配置定死，protectCore:false 可清，见 F4）`)
-  check('F2 fixture 非 core 死工具全部被卸（口径 A = 0%）', deadNonCoreTokens === 0, `deadNonCore=${deadNonCore.join(',') || '无'}`)
+  check('F1 默认配置下死 schema 占比 ≤5%（硬指标：开启但从未被调用的工具 / 全部进入请求的工具定义 token）',
+    main.ratio <= 0.05,
+    `${(main.ratio * 100).toFixed(2)}% = ${main.deadTokens}/${main.total} token；死工具=${main.dead.join(',') || '无'}`)
+  check('F1b 默认配置下非 core 死 schema 归零（插件自己开的工具一个不剩）',
+    deadNonCoreTokens === 0,
+    `${((deadNonCoreTokens / Math.max(1, main.total)) * 100).toFixed(2)}% = ${deadNonCoreTokens}/${main.total} token`)
   const usedCore = CALLED_NAMES.filter((name) => CORE_F.includes(name))
-  const keptCore = usedCore.filter((name) => enabledReal.includes(name))
-  check('F3 用过的 core 工具一个都没被误杀（关得更准而不是更狠）',
+  const keptCore = usedCore.filter((name) => main.real.includes(name))
+  check('F2 用过的 core 一个都没被误杀（关得更准而不是更狠）',
     keptCore.length === usedCore.length,
     `${keptCore.length}/${usedCore.length}：${keptCore.join(',')}`)
 
-  const enabledNoProtect = await runFixture(false)
-  const deadNoProtect = enabledNoProtect.filter((name) => !CALLED_NAMES.includes(name))
-  const totalNoProtect = enabledNoProtect.reduce((sum, name) => sum + tokensOf(name), 0)
-  const deadNoProtectTokens = deadNoProtect.reduce((sum, name) => sum + tokensOf(name), 0)
-  check('F4 protectCore:false 时连未使用的 core 也被清（口径 B 降到 0%）',
-    deadNoProtectTokens === 0,
-    `${((deadNoProtectTokens / Math.max(1, totalNoProtect)) * 100).toFixed(2)}% = ${deadNoProtectTokens}/${totalNoProtect} token`)
+  // 对照：protectCore:true（core 全常开）—— 死 schema 结构性偏高，如实列出这个取舍
+  const LEGACY_CORE = ['read', 'write', 'edit', 'ops_read_files', 'ops_grep', 'ops_glob', 'ops_bash', 'ops_inspect_local_file', 'todo_write', 'working_directory', 'skill', 'ask_user_question']
+  const enabledProtect = await runFixture(true, LEGACY_CORE)
+  const protectedRun = stat(enabledProtect)
+  check('F3 对照（旧 12 个 core + protectCore:true）死 schema 明显更高：旧默认的代价已量化',
+    protectedRun.ratio > main.ratio,
+    `protectCore:true = ${(protectedRun.ratio * 100).toFixed(2)}%（${protectedRun.deadTokens}/${protectedRun.total}）`
+      + ` vs 默认 = ${(main.ratio * 100).toFixed(2)}%（${main.deadTokens}/${main.total}）`)
 
   console.log(`\n  清理前：${FIXTURE_TOOLS.length} 工具 / ${beforeTokens} token，死 ${deadBefore.length} 个 / ${deadBeforeTokens} token = ${((deadBeforeTokens / Math.max(1, beforeTokens)) * 100).toFixed(2)}%`)
-  console.log(`  清理后：${enabled.length} 工具 / ${totalTokens} token，死 ${dead.length} 个 = ${(ratio * 100).toFixed(2)}%（口径 A 非core死=${deadNonCore.length}；阈值 5%；参考基线 11k）`)
-  console.log(`  下降：${(((beforeTokens - totalTokens) / Math.max(1, beforeTokens)) * 100).toFixed(1)}% token`)
+  console.log(`  清理后（默认配置）：${enabled.length} 工具 / ${main.total} token，死 ${main.dead.length} 个 = ${(main.ratio * 100).toFixed(2)}%（阈值 5%；参考基线 11k）`)
+  console.log(`  下降：${(((beforeTokens - main.total) / Math.max(1, beforeTokens)) * 100).toFixed(1)}% token`)
 }
 
 // ── 汇总 ────────────────────────────────────────────────────────────
