@@ -9,7 +9,7 @@ const check = (name, ok, extra = '') => results.push({ name, ok, extra })
 function makeHost(gateConfig) {
   const handlers = new Map()
   const sent = []
-  let provided = null
+  const provided = new Map()
   let agentIdSeq = 0
 
   const makeAgent = (id) => ({
@@ -49,12 +49,14 @@ function makeHost(gateConfig) {
       handlers.set(event, list)
       return () => {}
     },
+    // 宿主 provide(name, value) 按名字登记；插件现在 provide 两项（groupGate / toolToggleStats），
+    // 旧的单槽假宿主会被后一次覆盖，导致 host.gate 变成统计对象。
     provide: (name, value) => {
-      provided = value
+      provided.set(name, value)
       return () => {}
     },
     get: (name) => {
-      if (name === 'groupGate') return provided ?? undefined
+      if (name === 'groupGate') return provided.get('groupGate')
       if (name === 'agents') return agents
       if (name === 'sessionController') return undefined
       if (name === 'agentLoop') return undefined
@@ -77,7 +79,9 @@ function makeHost(gateConfig) {
     config,
     handlers,
     sent,
-    gate: provided,
+    get gate() {
+      return provided.get('groupGate')
+    },
     fire: (event, payload) => {
       for (const listener of handlers.get(event) ?? []) listener(payload)
     },

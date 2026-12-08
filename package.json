@@ -43,7 +43,7 @@
   "scripts": {
     "build": "bash scripts/build.sh",
     "check": "node scripts/tsc.mjs -p tsconfig.json --noEmit",
-    "test": "node tests/gate.test.mjs && node tests/diagnostics.test.mjs && node tests/cleanup.test.mjs",
+    "test": "node tests/gate.test.mjs && node tests/diagnostics.test.mjs && node tests/cleanup.test.mjs && node tests/known-sync.test.mjs",
     "verify": "npm run check && npm test",
     "tools:report": "node scripts/tool-report.mjs",
     "tools:fixture": "node tests/fixture-diagnostics.mjs",

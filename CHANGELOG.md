@@ -4,6 +4,20 @@
 
 ## [Unreleased]
 
+### 修复：会话中途接入的工具永久不可见（known → allow 同步）
+
+- 病灶：`compile()` 用实时 `knownOf()` 算 allow，但 `restrict({ allow })` 是施加时刻的快照。
+  MCP 在会话中途接入的工具不在旧 allow 里，`layers.every(layer => layer.admits(name))` 为假 →
+  **面板能看见、模型永远拿不到**。配好的模式（`mcp_tool_*`、`group:re_a`）在工具出现前展开为空，
+  之后也不会自动重展开。
+- 改法：监听 `tools/change`（宿主零参数 emit，`dsh-tools/lib/index.js:411`）→ 微任务合并成一次冲刷
+  → 每个活跃会话重算 allow；`allow.join('\u0000')` 签名未变则不重建 `restrict()`。
+  冲刷期间到达的事件记 `pendingDirty` 并在本轮后补跑，自激幂等、不成环。
+- 另：`SELF_TOOLS`（`tool_permission`/`tool_toggle`）不进清理候选、不进死 schema 分母。
+- 验收：新增 `tests/known-sync.test.mjs`（H1–H7，8/8 通过），
+  `npm run verify` 全绿（44/20/34/8）；43 次 `tools/change` → `flushes=2 viewCalls=4 rebuilt=2`
+  （2 个会话），不是 43×2。
+
 ### 阶段二补强：长会话可观测性与降级可见性
 
 - `readHistory()` 新增 `session.log` 裁剪交叉校验：宿主 `Session.log` 目前是 append-only 私有数组
