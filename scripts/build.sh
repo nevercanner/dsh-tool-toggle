@@ -21,15 +21,21 @@ fi
 
 TSC="$CHECKOUT/node_modules/.bin/tsc"
 if [ ! -x "$TSC" ] && [ ! -f "$TSC.cmd" ]; then
-  echo "build: tsc not found at $TSC" >&2
-  exit 1
+  # 没有 checkout 自带的 tsc（例如只装了运行时 asar 的机器）：退到本仓库的解析器
+  # （scripts/tsc.mjs 会依次试 DSH_CHECKOUT / 本地 / npx 缓存 / PATH）
+  echo "build: tsc not found at $TSC — falling back to scripts/tsc.mjs" >&2
+  node scripts/tsc.mjs -p tsconfig.json
+  echo "=== Build complete (fallback tsc) ==="
+  exit 0
 fi
 
 link_pkg() {
   local target="$CHECKOUT/$2"
   if [ ! -e "$target" ]; then
-    echo "build: dependency target missing: $target" >&2
-    exit 1
+    # 只有运行时产物的机器拿不到源码包；编译只要类型齐（cordis 已有 ambient 兜底），
+    # 这里降级为警告，别让整条构建链断掉。
+    echo "build: skip missing dependency target: $target" >&2
+    return 0
   fi
   node -e "
     const fs = require('fs');

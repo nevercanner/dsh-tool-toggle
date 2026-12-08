@@ -1,0 +1,107 @@
+#!/usr/bin/env node
+/**
+ * 真实会话复跑对比（阶段二交付的一部分）。
+ *
+ * 输入：阶段一在真实会话里落下的 diagnostics/real-session-tool-usage.jsonl
+ * （一行一次请求：enabledTools[] 带每工具 estimatedDefinitionTokens、calledThisTurn、callCountTotal）。
+ *
+ * 输出：清理前 vs 清理后的工具定义 token、死 schema 占比，并给两种口径：
+ *   口径 A  protectCore=true  —— 用过的 + 配置里的 core（默认推荐，保守）
+ *   口径 B  protectCore=false —— 只有用过的（激进，死 schema 归零）
+ *
+ * 说明与边界（别把估算当实测）：
+ *  - 这里的「用过」= callCountTotal > 0，比清理逻辑更宽松：清理按 lookbackTurns 衰减，
+ *    超出窗口的工具会被卸掉，所以真实清理后的集合 ≤ 本脚本算出的集合，节省只会更多。
+ *  - token 仍是 chars/4 估算，与阶段一同口径，绝对值偏低，占比不受影响。
+ */
+import { readFileSync, existsSync } from 'node:fs'
+import { resolve } from 'node:path'
+
+const DEFAULT_CORE = [
+  'read', 'write', 'edit', 'ops_read_files', 'ops_grep', 'ops_glob', 'ops_bash',
+  'ops_inspect_local_file', 'todo_write', 'working_directory', 'skill', 'ask_user_question',
+]
+
+const path = resolve(process.argv[2] ?? 'diagnostics/real-session-tool-usage.jsonl')
+if (!existsSync(path)) {
+  console.error(`找不到真实会话 JSONL：${path}`)
+  console.error('先打开埋点跑一段真实会话（config diagnostics.enabled=true 或 DSH_TOOL_TOGGLE_DIAG=1），或指定路径：')
+  console.error('  node scripts/cleanup-projection.mjs <path-to-jsonl>')
+  process.exit(2)
+}
+
+/** 每个工具在所有请求里的最大 token 估算 + 是否被调用过 */
+const tools = new Map()
+let requests = 0
+let peakTokens = 0
+let sumTokens = 0
+
+for (const line of readFileSync(path, 'utf8').split('\n')) {
+  if (!line.trim()) continue
+  let record
+  try {
+    record = JSON.parse(line)
+  } catch {
+    continue
+  }
+  requests += 1
+  const enabled = Array.isArray(record.enabledTools) ? record.enabledTools : []
+  const total = Number(record.toolDefinitionTokens ?? 0)
+  peakTokens = Math.max(peakTokens, total)
+  sumTokens += total
+  for (const tool of enabled) {
+    const name = String(tool?.name ?? '')
+    if (!name) continue
+    const tokens = Number(tool?.estimatedDefinitionTokens ?? 0)
+    const entry = tools.get(name) ?? { name, tokens: 0, called: false }
+    entry.tokens = Math.max(entry.tokens, tokens)
+    if (Number(tool?.callCountTotal ?? 0) > 0 || record.calledThisTurn?.includes?.(name)) entry.called = true
+    tools.set(name, entry)
+  }
+}
+
+const all = [...tools.values()]
+const sum = (list) => list.reduce((total, tool) => total + tool.tokens, 0)
+const pct = (part, whole) => (whole === 0 ? '0.00' : ((part / whole) * 100).toFixed(2))
+
+const beforeTokens = sum(all)
+const deadBefore = all.filter((tool) => !tool.called)
+const used = all.filter((tool) => tool.called)
+
+const coreSet = new Set(DEFAULT_CORE)
+const conservative = all.filter((tool) => tool.called || coreSet.has(tool.name))
+const aggressive = used
+
+const report = (label, kept) => {
+  const keptTokens = sum(kept)
+  const dead = kept.filter((tool) => !tool.called)
+  const deadTokens = sum(dead)
+  return {
+    label,
+    tools: kept.length,
+    tokens: keptTokens,
+    dead: dead.length,
+    deadTokens,
+    deadPct: pct(deadTokens, keptTokens),
+    savedPct: pct(beforeTokens - keptTokens, beforeTokens),
+  }
+}
+
+const rows = [report('口径 A protectCore=true（推荐）', conservative), report('口径 B protectCore=false（激进）', aggressive)]
+
+console.log(`\n真实会话复跑对比 · ${path}`)
+console.log(`请求 ${requests} 次 · 清理前 ${all.length} 工具 / ${beforeTokens} token（峰值 ${peakTokens}，均值 ${Math.round(sumTokens / Math.max(1, requests))}）`)
+console.log(`其中从没被调用 ${deadBefore.length} 个 / ${sum(deadBefore)} token = ${pct(sum(deadBefore), beforeTokens)}%\n`)
+console.log('口径'.padEnd(34) + '工具'.padStart(6) + 'token'.padStart(9) + '死工具'.padStart(8) + '死token%'.padStart(11) + '省%'.padStart(8))
+for (const row of rows) {
+  console.log(
+    row.label.padEnd(34)
+    + String(row.tools).padStart(6)
+    + String(row.tokens).padStart(9)
+    + String(row.dead).padStart(8)
+    + String(row.deadPct).padStart(11)
+    + String(row.savedPct).padStart(8),
+  )
+}
+console.log('\n口径说明：chars/4 估算，中文偏低；「用过」= callCountTotal>0，比真实清理（lookback 衰减）更宽松，')
+console.log('所以真实清理后的集合 ≤ 上表，节省只会更多。死 schema 硬指标看「死token%」列，阈值 5%。')

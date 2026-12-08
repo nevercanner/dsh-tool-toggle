@@ -14,7 +14,17 @@
  * 重启会话后回到默认集合；显式"常开"的会写进 config 的 alwaysOn。
  */
 import type { Context } from '@deepseek-ai/cordis'
+import { createHash } from 'node:crypto'
+import { resolve } from 'node:path'
 import z from '@deepseek-ai/schemastery'
+import { createDiagnostics, tokensOfDefinition } from './diagnostics.js'
+import { planCleanup } from './cleanup.js'
+
+/**
+ * 全仓唯一的 token 估算口径（chars/4）。测试与脚本从入口 re-export 拿，
+ * 保证「报告里的 token」「测试断言的 token」与运行时埋点是同一个实现。
+ */
+export { estimateTokens, TOKEN_ESTIMATOR } from './tokenize.js'
 
 export const name = '@dsh-external/dsh-tool-toggle'
 export const inject = ['tools', 'agents']
@@ -72,6 +82,49 @@ export const Config = z.object({
    */
   turnScoped: z.boolean().default(true),
   /**
+   * 诊断埋点（阶段一）：把每一步真正进入请求的工具定义与调用情况按行写 JSONL，
+   * 先把「30k 里到底谁在涨」量化出来，再谈怎么关。
+   *
+   * 默认关闭且零开销：关闭时不注册监听、不深拷贝 schema、不碰文件系统。
+   * 环境变量 `DSH_TOOL_TOGGLE_DIAG=1` 可强制打开（免改 profile 配置）。
+   */
+  diagnostics: z
+    .object({
+      enabled: z.boolean().default(false),
+      /** JSONL 落盘路径；相对路径按进程 cwd 解析 */
+      path: z.string().default('diagnostics/tool-usage.jsonl'),
+    })
+    .default({ enabled: false, path: 'diagnostics/tool-usage.jsonl' }),
+  /**
+   * 每轮强制清理（阶段二）：**不问模型**，每轮请求组装前按
+   * 「词面相关 + 时间衰减 + 保护规则」算出该卸谁，写进 `forceDenied`。
+   *
+   * 为什么不问模型：MemTool 的数据显示让模型自主关闭只有 0–60% 有效，
+   * workflow 式强制判断能到 90–94%。代价是增删工具会打断前缀缓存，
+   * 所以清理只在「本轮没有相关调用」时动手，且 core/pin/pending 一律豁免。
+   */
+  cleanup: z
+    .object({
+      /** 默认开：这是本插件省 token 的主手段；关掉即回到纯手工开关 */
+      enabled: z.boolean().default(true),
+      /** 时间衰减窗口（轮）：超过这么多轮没调用过，recency 归零 */
+      lookbackTurns: z.number().default(5),
+      /** 低于该分数即卸载（0–1） */
+      dropThreshold: z.number().default(0.3),
+      /** 显式 pin：永不自动卸载（工具名/前缀/分组，写法同 names） */
+      protect: z.array(z.string()).default([]),
+      /**
+       * coreTools 是否永久豁免清理。
+       *
+       * 默认 true：core 是「配置里定死的基础工具」，不因为几轮没用就被摘掉。
+       * 设成 false 则 core 也按使用情况清 —— 长会话里没被调用的 core（例如
+       * ask_user_question）同样会被卸掉，死 schema 占比能压得更低，代价是
+       * 模型偶尔要多一次 `tool_permission` 才能用回基础工具。
+       */
+      protectCore: z.boolean().default(true),
+    })
+    .default({ enabled: true, lookbackTurns: 5, dropThreshold: 0.3, protect: [], protectCore: true }),
+  /**
    * 群消息门禁：同一 agent 内把群消息**串行化**，处理一条再接一条。
    *
    * 为什么需要：宿主 `Inbox.claim()` 会把 `next-step` 目标的消息在**同一轮**
@@ -96,6 +149,8 @@ export interface PluginConfig {
   defaultAllow: string[]
   defaultDeny: string[]
   turnScoped: boolean
+  diagnostics: { enabled: boolean; path: string }
+  cleanup: { enabled: boolean; lookbackTurns: number; dropThreshold: number; protect: string[]; protectCore?: boolean }
   gate: { enabled: boolean; limit: number; showInUi: boolean }
 }
 
@@ -107,7 +162,8 @@ type ToolExec = {
 type ToolsService = {
   restrict(filter: { allow?: string[]; deny?: string[] }): () => void
   view(scope: unknown): { visible: Map<string, unknown>; knownNames: Set<string> }
-  schemas(scope: unknown): Array<{ name: string }>
+  /** 模型可见的工具定义投影（name + description + parameters），用于诊断估算 */
+  schemas(scope: unknown): Array<{ name: string; description?: unknown; parameters?: unknown }>
   register(def: unknown): () => void
 }
 
@@ -131,6 +187,23 @@ type AgentState = {
   turnExtra: Set<string>
   /** 本轮临时禁止 */
   turnDenied: Set<string>
+  /**
+   * 阶段二清理出来的「本轮强制卸载」集合。
+   *
+   * 单独一个字段而不是塞进 turnDenied，是为了让三件事互不干扰：
+   *  - `list` 能单独告诉模型「这些是自动关的，不是我手动关的」（面板同步的数据来源）
+   *  - 下一轮重算时整块替换，不会被手工 off/on 污染
+   *  - 显式 `action:"on"` 能精准地把某个工具从这里摘掉（用户明确要开就开）
+   */
+  forceDenied: Set<string>
+  /** 显式 pin（永不自动卸载）：配置 cleanup.protect + 运行期 scope:"session" 的 on */
+  pinned: Set<string>
+  /** 每工具调用画像，清理打分用（与 diagnostics 无关，关掉埋点也照常维护） */
+  usage: Map<string, { lastUsedTurn?: number; count: number }>
+  /** session.log 已处理到的 seq（增量扫描，避免每轮重扫全部事件） */
+  logCursor: number
+  /** 上次清理发生在哪一轮（每轮只算一次，step 内不重复） */
+  lastCleanupTurn?: number
   /** 已结束的轮数（自增，仅用于展示"这是第几轮） */
   turns: number
   /** 当前生效的 restrict disposer */
@@ -474,6 +547,10 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
   const compile = (agentId: string, state: AgentState): string[] => {
     const known = knownOf(agentId)
     const allow = new Set<string>(config.coreTools ?? [])
+    // 插件自己的开关工具永远放行：否则「关得太多」时模型连 tool_permission 都看不见，
+    // 会话就被锁死在收窄后的集合里，再也开不回来。
+    allow.add('tool_permission')
+    allow.add('tool_toggle')
     const allowEntries = new Set<string>([
       ...(config.defaultAllow ?? []),
       ...state.policyAllow,
@@ -486,6 +563,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       ...state.policyDeny,
       ...state.denied,
       ...state.turnDenied,
+      ...state.forceDenied,
     ]
     for (const name of [...allow]) {
       if (denyPatterns.some((pattern) => matchesTool(name, pattern))) allow.delete(name)
@@ -522,6 +600,10 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
         policyDeny: new Set<string>(),
         turnExtra: new Set<string>(),
         turnDenied: new Set<string>(),
+        forceDenied: new Set<string>(),
+        pinned: new Set<string>(config.cleanup?.protect ?? []),
+        usage: new Map<string, { lastUsedTurn?: number; count: number }>(),
+        logCursor: 0,
         turns: 0,
       }
       states.set(agentId, state)
@@ -545,6 +627,317 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     applyTo(agentId)
   }
 
+  // ── 诊断埋点（阶段一）：先量化，不动行为 ─────────────────────────────
+  //
+  // 关闭时这里只算一个布尔：不注册监听、不读 schema、不碰文件。
+  // 打开后每个 step 记一行：谁进了请求、各自多少 token、本会话谁被调用过。
+  const diagConfig = config.diagnostics ?? { enabled: false, path: 'diagnostics/tool-usage.jsonl' }
+  const diagnosticsOn = diagConfig.enabled === true || process.env.DSH_TOOL_TOGGLE_DIAG === '1'
+  const diagnosticsPath = resolve(diagConfig.path || 'diagnostics/tool-usage.jsonl')
+  const diagnostics = diagnosticsOn
+    ? createDiagnostics({
+        path: diagnosticsPath,
+        warn: (message: string) => ctx.logger?.warn?.(`[dsh-tool-toggle] ${message}`),
+      })
+    : undefined
+
+  if (diagnostics) ctx.logger?.info?.(`[dsh-tool-toggle] 诊断埋点开启：${diagnosticsPath}`)
+
+  /** 每会话的调用画像（只服务诊断，关掉埋点后不再增长） */
+  type UsageState = {
+    /** 观察到的最多用户消息数（= 轮次，单调不减） */
+    turn: number
+    /** 已计入过的 tool-call id，避免同一调用在多步之间重复计数 */
+    seenCalls: Set<string>
+    /** 每工具累计调用次数 */
+    calls: Map<string, number>
+    /** 本会话累计调用次数 */
+    total: number
+  }
+  const usages = new Map<string, UsageState>()
+
+  const usageOf = (agentId: string): UsageState => {
+    let usage = usages.get(agentId)
+    if (!usage) {
+      usage = { turn: 0, seenCalls: new Set<string>(), calls: new Map<string, number>(), total: 0 }
+      usages.set(agentId, usage)
+    }
+    return usage
+  }
+
+  /** 取最后一条用户消息的纯文本（只用于长度与哈希，不落原文） */
+  const lastUserText = (messages: unknown): string => {
+    const list = Array.isArray(messages) ? messages : []
+    for (let index = list.length - 1; index >= 0; index -= 1) {
+      const message = list[index] as { role?: string; content?: unknown }
+      if (!message || message.role !== 'user') continue
+      if (typeof message.content === 'string') return message.content
+      if (Array.isArray(message.content)) {
+        return message.content
+          .map((part) => {
+            const block = part as { type?: string; text?: string }
+            return block && block.type === 'text' ? block.text ?? '' : ''
+          })
+          .join('')
+      }
+      return ''
+    }
+    return ''
+  }
+
+  /** 最后一条用户消息的下标（本轮起点；没有则 0） */
+  const lastUserIndex = (messages: unknown): number => {
+    const list = Array.isArray(messages) ? messages : []
+    for (let index = list.length - 1; index >= 0; index -= 1) {
+      if ((list[index] as { role?: string })?.role === 'user') return index
+    }
+    return 0
+  }
+
+  /** 统计一条转录里的用户消息数与 assistant 的 tool-call 块 */
+  const collectCalls = (
+    messages: unknown,
+    fromIndex: number,
+  ): Array<{ id: string; name: string }> => {
+    const list = Array.isArray(messages) ? messages : []
+    const calls: Array<{ id: string; name: string }> = []
+    for (let index = Math.max(0, fromIndex); index < list.length; index += 1) {
+      const content = (list[index] as { content?: unknown })?.content
+      if (!Array.isArray(content)) continue
+      for (const part of content) {
+        const block = part as { type?: string; id?: unknown; name?: unknown }
+        if (!block || block.type !== 'tool-call') continue
+        if (typeof block.name !== 'string' || block.name === '') continue
+        const id = typeof block.id === 'string' && block.id !== '' ? block.id : `${block.name}#${index}`
+        calls.push({ id, name: block.name })
+      }
+    }
+    return calls
+  }
+
+  /**
+   * 记一步：在工具定义组装完成、请求发出之前落一条 JSONL。
+   *
+   * 口径（两个都经真实会话探针校正过，见 diagnostics/ 的探针记录）：
+   *  - `enabledTools` 取宿主 `tools.schemas(agent)` —— 模型可见投影
+   *    （`dsh-tools/lib/index.js` 的 `schemas(scope, toolSet)` → `definitions().map(projectToolSchema)`），
+   *    与请求同源，不是插件自己猜的集合。
+   *  - **调用记录不能读 `payload.messages`**：实测宿主在 `agent/pre-step` 投递的 messages
+   *    以及 `await next()` 返回的 decision.messages 恒为空数组（186 工具的真实会话连跑 35 步全为 0）。
+   *    完整转录挂在 `agent.session.derived`（形如 `{role, content:[{type:'tool-call',id,name,...}]}`），
+   *    这里优先读它，payload.messages 只作兜底。
+   */
+  const recordStep = (agentId: string, payload: any): void => {
+    if (!diagnostics) return
+    const usage = usageOf(agentId)
+    const agent = payload?.agent
+    const messages = agent?.session?.derived ?? payload?.messages
+    const list = Array.isArray(messages) ? messages : []
+
+    let userMessages = 0
+    for (const message of list) {
+      if ((message as { role?: string })?.role === 'user') userMessages += 1
+    }
+    // 宿主给的 payload.turn 优先（它与阶段二清理用同一个轮次基准，避免两处口径错位）；
+    // 老宿主/测试载荷没有该字段时退回「用户消息计数」。
+    const hostTurn = typeof payload?.turn === 'number' ? payload.turn : 0
+    usage.turn = hostTurn > 0 ? hostTurn : Math.max(usage.turn, userMessages) || Math.max(1, usage.turn)
+
+    const from = lastUserIndex(messages)
+    const calls = collectCalls(messages, from)
+    for (const call of calls) {
+      if (usage.seenCalls.has(call.id)) continue
+      usage.seenCalls.add(call.id)
+      usage.calls.set(call.name, (usage.calls.get(call.name) ?? 0) + 1)
+      usage.total += 1
+    }
+    const calledThisTurn: string[] = []
+    for (const call of calls) {
+      if (!calledThisTurn.includes(call.name)) calledThisTurn.push(call.name)
+    }
+
+    const schemas = agent?.ctx?.tools?.schemas?.(agent) ?? []
+    const enabledTools = (Array.isArray(schemas) ? schemas : [])
+      .map(tokensOfDefinition)
+      .sort((left, right) => right.estimatedDefinitionTokens - left.estimatedDefinitionTokens)
+    const totalTokens = enabledTools.reduce(
+      (sum, entry) => sum + entry.estimatedDefinitionTokens,
+      0,
+    )
+
+    const query = lastUserText(messages)
+    diagnostics.record({
+      sessionId: agentId,
+      turn: usage.turn,
+      step: typeof payload?.step === 'number' ? payload.step : undefined,
+      queryLen: query.length,
+      queryHash: createHash('sha256').update(query).digest('hex').slice(0, 16),
+      enabledTools,
+      toolDefinitionTokens: totalTokens,
+      calledThisTurn,
+      callCountTotal: usage.total,
+      callCounts: Object.fromEntries(usage.calls),
+    })
+  }
+
+  // 关闭时不注册任何监听：这是「零额外开销」的实现点（不是靠 recordStep 里早退）
+  /** 从一条事件里抽纯文本（user/message 的 data 形状随宿主版本略有差异，都兜住） */
+  const textOfEvent = (data: any): string => {
+    const message = data?.message ?? data
+    const content = message?.content
+    if (typeof content === 'string') return content
+    if (Array.isArray(content)) {
+      return content
+        .map((block: any) => (typeof block?.text === 'string' ? block.text : ''))
+        .join('\n')
+        .trim()
+    }
+    if (typeof message?.text === 'string') return message.text
+    return ''
+  }
+
+  /**
+   * 读本会话的「调用画像」：已回的调用次数、未回的工具、本轮在用的工具、本轮 query。
+   *
+   * 数据源是 `session.log`（`tool/call` 事件自带 `{turn, step, callId, name}`），
+   * 而**不是** `session.derived`：derived 是折叠后的消息视图，长会话会窗口化，
+   * 早期调用会被裁掉 → 把「用过但已出窗」的工具误判成死 schema。log 是全量事件流，
+   * 且 turn 字段与 `agent/pre-step` 的 payload.turn 同源。
+   */
+  const readHistory = (agent: any, state: AgentState): {
+    pending: string[]
+    chain: string[]
+    query: string
+    turn: number
+  } => {
+    const log: any[] = Array.isArray(agent?.session?.log) ? agent.session.log : []
+    const opened = new Map<string, string>() // callId -> name
+    const turnCalls = new Set<string>()
+    let query = ''
+    let turn = 0
+    for (const event of log) {
+      const type = String(event?.type ?? '')
+      const seq = Number(event?.seq ?? 0)
+      if (type === 'tool/call') {
+        const data = event?.data ?? {}
+        const name = String(data.name ?? '')
+        const callId = String(data.callId ?? '')
+        const callTurn = Number(data.turn ?? 0)
+        if (callId) opened.set(callId, name)
+        if (name && callTurn > 0) turnCalls.add(name)
+        if (name && seq > state.logCursor) {
+          const usage = state.usage.get(name) ?? { count: 0 }
+          usage.count += 1
+          if (callTurn > 0 && (usage.lastUsedTurn === undefined || callTurn > usage.lastUsedTurn)) {
+            usage.lastUsedTurn = callTurn
+          }
+          state.usage.set(name, usage)
+        }
+      } else if (type === 'tool/result') {
+        const data = event?.data ?? {}
+        const callId = String(data.callId ?? data?.message?.toolCallId ?? '')
+        if (callId) opened.delete(callId)
+      } else if (type === 'user/message') {
+        const text = textOfEvent(event?.data)
+        if (text) query = text
+      }
+    }
+    // 增量游标：只增不减，避免重扫时重复累加 count
+    const lastSeq = log.length > 0 ? Number(log[log.length - 1]?.seq ?? 0) : 0
+    if (lastSeq > state.logCursor) state.logCursor = lastSeq
+    return { pending: [...opened.values()].filter(Boolean), chain: [...turnCalls], query, turn }
+  }
+
+  /**
+   * 每轮强制清理：在**工具定义组装前**把该卸的工具算出来写进 `forceDenied`。
+   *
+   * 不询问模型 —— 让模型自己决定关（MemTool 的 0–60%）不可靠。
+   * 纯计算全部在 `cleanup.ts`（同输入同输出），这里只负责取数据、写状态、同步面板。
+   */
+  const runCleanup = (agentId: string, payload: any): void => {
+    const state = stateOf(agentId)
+    const agent = ctx.agents?.get?.(agentId)
+    if (!agent) return
+    const hostTurn = typeof payload?.turn === 'number' ? payload.turn : 0
+    const turn = hostTurn > 0 ? hostTurn : state.turns + 1
+    if (state.lastCleanupTurn === turn) return // 同一轮只算一次
+    const history = readHistory(agent, state)
+    state.lastCleanupTurn = turn
+
+    const known = knownOf(agentId)
+    const descriptionOf = new Map<string, string>()
+    try {
+      const schemas = agent?.ctx?.tools?.schemas?.(agent)
+      if (Array.isArray(schemas)) {
+        for (const definition of schemas) {
+          const name = String(definition?.name ?? '')
+          if (name) descriptionOf.set(name, String(definition?.description ?? ''))
+        }
+      }
+    } catch {
+      // 拿不到描述就按「只有名字」打分，不影响保护规则
+    }
+
+    const names = [...known]
+    // 「模型本轮明确点名」的廉价近似：query 里出现完整工具名或它的短名。
+    // 阶段五会把这里换成 detectExplicitToolIntent(reply, catalog) 的严格判定。
+    const lowered = history.query.toLowerCase()
+    const explicit = names.filter((name) => {
+      if (!name) return false
+      const short = name.split('.').pop() ?? name
+      return lowered.includes(name.toLowerCase()) || (short.length >= 4 && lowered.includes(short.toLowerCase()))
+    })
+
+    const plan = planCleanup({
+      turn,
+      query: history.query,
+      lookbackTurns: cleanupConfig.lookbackTurns,
+      dropThreshold: cleanupConfig.dropThreshold,
+      candidates: names.map((name) => ({ name, description: descriptionOf.get(name) ?? '' })),
+      usage: Object.fromEntries(state.usage),
+      core: cleanupConfig.protectCore === false ? [] : (config.coreTools ?? []),
+      pinned: [...new Set([...state.pinned, ...expandEntries(agentId, new Set(cleanupConfig.protect ?? []), known)])],
+      explicit,
+      pending: history.pending,
+      chain: history.chain,
+    })
+
+    const next = new Set(plan.drop)
+    const changed = next.size !== state.forceDenied.size
+      || [...next].some((name) => !state.forceDenied.has(name))
+    state.forceDenied = next
+    // 面板同步的数据来源就是 forceDenied：tool_permission list 会把它列进 released
+    if (changed) applyTo(agentId)
+    ctx.logger?.info?.(
+      `dsh-tool-toggle: cleanup turn=${turn} released=${plan.drop.length} kept=${plan.keep.length}`,
+    )
+  }
+
+  const cleanupConfig = config.cleanup ?? { enabled: true, lookbackTurns: 5, dropThreshold: 0.3, protect: [], protectCore: true }
+
+  if (diagnostics || cleanupConfig.enabled) {
+    ctx.on('agent/pre-step', (payload: any, next: () => Promise<unknown>) => {
+      const agentId = String(payload?.agent?.id ?? '')
+      if (cleanupConfig.enabled) {
+        // fail-open：清理逻辑炸了就保持原集合，绝不打断回合（只 warn 一次）
+        try {
+          runCleanup(agentId, payload)
+        } catch (error) {
+          ctx.logger?.warn?.(`dsh-tool-toggle: cleanup failed, keeping tool set unchanged: ${String(error)}`)
+        }
+      }
+      if (diagnostics) {
+        try {
+          recordStep(agentId, payload)
+        } catch (error) {
+          // fail-open：埋点炸了也绝不影响本轮请求
+          ctx.logger?.warn?.(`dsh-tool-toggle: 诊断埋点失败，本轮忽略：${String(error)}`)
+        }
+      }
+      return next()
+    })
+  }
+
   // ── 新建 agent 时立刻收窄，别等第一轮把全量 schema 发出去 ──
   ctx.on('agent/created', ({ agent }: { agent: { id: string } }) => {
     if (!agent) return
@@ -555,7 +948,10 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
   ctx.on('agent/disposed', ({ agent }: { agent: { id: string } }) => {
     const state = agent && states.get(agent.id)
     state?.dispose?.()
-    if (agent) states.delete(agent.id)
+    if (agent) {
+      states.delete(agent.id)
+      usages.delete(agent.id)
+    }
     // 门禁清理：清队列、清回执、释放定时器，避免泄漏
     if (agent) {
       const gate = gates.get(agent.id)
@@ -615,13 +1011,14 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
           groups: { type: 'array', items: { type: 'string' } },
           gate: {
             type: 'object',
-            additionalProperties: false,
-            required: ['enabled', 'limit', 'current', 'currentText', 'queued', 'length'],
+            // 宿主的 schema 校验器拒绝 type 数组（['string','null'] 会报
+            // 'must be a single type string'），所以 current/currentText 不进 schema：
+            // 它们运行期可以为 null，作为附加字段返回即可。
+            additionalProperties: true,
+            required: ['enabled', 'limit', 'queued', 'length'],
             properties: {
               enabled: { type: 'boolean' },
               limit: { type: 'number' },
-              current: { type: ['string', 'null'] },
-              currentText: { type: ['string', 'null'] },
               length: { type: 'number' },
               queued: {
                 type: 'array',
@@ -757,6 +1154,13 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
               ? state.denied
               : state.turnDenied
         for (const t of targets) bucket.add(t)
+        if (args.action === 'on') {
+          // 用户/模型明确要开：从强制卸载集合里摘掉，并且会话级开启视为 pin
+          for (const name of expandEntries(agentId, new Set(targets), knownOf(agentId))) {
+            state.forceDenied.delete(name)
+            if (scope === 'session') state.pinned.add(name)
+          }
+        }
         applyTo(agentId)
       } else if (args.action === 'policy') {
         const allow = args.allow ?? []
@@ -772,6 +1176,9 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
         state.policyDeny.clear()
         state.turnExtra.clear()
         state.turnDenied.clear()
+        state.forceDenied.clear()
+        state.pinned.clear()
+        state.lastCleanupTurn = undefined
         applyTo(agentId)
       }
 
@@ -785,6 +1192,8 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
         visible,
         hidden,
         groups: Object.keys(config.groups),
+        /** 本轮被清理强制卸载的工具（面板据此显示为关闭，不是「面板开着、实际没注入」） */
+        released: [...state.forceDenied].sort(),
         turn: {
           number: state.turns,
           opened: [...state.turnExtra].sort(),

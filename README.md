@@ -47,7 +47,81 @@ turnScoped: true                                # true = 临时开关轮末回�
 groups: { web: [...], browser: [...], ... }     # 分组名 → 工具名列表
 enabled: true
 gate: { enabled: true, limit: 5, showInUi: true }  # 群消息门禁（可选）
+diagnostics:                                    # 诊断埋点（阶段一，默认关闭）
+  enabled: false                                # true 或 env DSH_TOOL_TOGGLE_DIAG=1
+  path: diagnostics/tool-usage.jsonl            # 一行一次请求，相对进程 cwd
+cleanup:                                        # 每轮强制清理（阶段二）
+  enabled: true                                 # 关掉就退回「模型自主开关」
+  lookbackTurns: 5                              # 打分的时间衰减窗口（轮）
+  dropThreshold: 0.35                           # 低于该分即卸载（0~1）
+  protect: []                                   # 永不清理的工具/分组（等价 pin）
+  protectCore: true                             # true = coreTools 永远免清理
 ```
+
+### 诊断埋点（`diagnostics`）
+
+关闭时**零额外开销**：不注册 `agent/pre-step` 监听、不深拷贝 schema、不碰文件系统。
+
+打开后每个 step 写一行 JSONL，字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `sessionId` / `turn` / `step` | 会话、轮次（用户消息计数）、本轮第几步 |
+| `queryLen` / `queryHash` | 本轮用户输入的长度与 sha256 前 16 位（**不存原文**） |
+| `enabledTools[]` | 本步进入请求的定义：`name` + `estimatedDefinitionTokens`（按 token 降序） |
+| `toolDefinitionTokens` | 定义 token 总计（与 11k 基线同口径） |
+| `calledThisTurn[]` | 本轮已被模型调用的工具名 |
+| `callCountTotal` / `callCounts` | 本会话累计调用次数 / 每工具累计次数 |
+| `estimator` | 估算器标识（全仓只有 `src/tokenize.ts` 的 `estimateTokens()`，`chars/4@1`） |
+
+口径（经真实会话探针校正，2026-12-08）：
+
+- `enabledTools` 取宿主 `tools.schemas(agent)` —— 即 `dsh-tools` 的
+  `schemas(scope, toolSet) → definitions().map(projectToolSchema)` 投影出的**模型可见定义**，
+  与真实请求同源，不是插件自己猜的集合。
+- **调用记录读 `agent.session.derived`，不读 `payload.messages`**：实测宿主在 `agent/pre-step`
+  投递的 `messages` 与 `await next()` 返回的 `decision.messages` 恒为空数组
+  （186 工具的真实会话连跑 35 步全为 0，见 diagnostics/pre-step-payload.jsonl）；
+  完整转录挂在 `agent.session.derived`，形如 `{ role, content: [{ type: 'tool-call', id, name, arguments }] }`。
+- `turn` 优先取宿主 `payload.turn`（与阶段二清理同一轮次基准），缺失时退回用户消息计数。
+- 估算口径 `chars/4`：中文约 1–1.5 token/字，**绝对值偏低**；占比类指标不受影响。
+
+汇总：
+
+```bash
+npm run tools:fixture                                  # 造 20 工具 / 5 轮 / 12 个死 schema 的 fixture
+node scripts/tool-report.mjs --path diagnostics/fixture-tool-usage.jsonl
+```
+
+输出把**死 schema 占比与 5% 阈值并排**（硬指标），工具定义 token 只作参考列；
+`--strict` 时超阈值退出码为 1，`--json` 出机器可读结果。
+
+## 每轮强制清理（`cleanup`）
+
+不让模型自己决定关（MemTool 的结论：自主关闭 0–60%，强制判断 90–94%）。每轮用户输入进来、
+工具定义组装之前，插件固定跑一次清理判断，**不问模型**：
+
+| 步骤 | 做什么 |
+| --- | --- |
+| 输入 | 当前可见工具（name + 描述）、`agent.session.log` 里的调用记录、本轮 query |
+| 打分 | `0.5 × 描述/名字与 query 的词面重合 + 0.5 × 时间衰减`；query 出现完整工具名直接记 1 分 |
+| 衰减 | `recency = 1 − age / (lookbackTurns + 1)`，`age` = 距上次调用的轮数 |
+| 卸载 | 分数 < `dropThreshold` 且不在任何保护名单 → 移出请求 |
+
+保护规则（优先级从高到低，全部有单测）：
+
+1. `coreTools`（`protectCore: true` 时）
+2. `pinned`：`cleanup.protect` 配置 + 会话里 `{action:"on", scope:"session"}` 打开的工具
+3. `explicit`：本轮 query 里点名要用的工具
+4. `inflight`：已发出 `tool/call`、结果还没回来的工具
+5. `chain`：本轮已经调用过的工具链（同一轮内不拆断）
+
+纯函数、确定性：`src/cleanup.ts` 的 `planCleanup()` 不读 wall clock、不用随机数，同样输入必然同样输出。
+清理失败 **fail-open**：`ctx.logger.warn('dsh-tool-toggle: cleanup failed, keeping tool set unchanged: …')`，
+集合原样保留，回合照常结束。被卸掉的工具会出现在 `{action:"list"}` 的 `released[]` 里，
+面板据此同步显示为关闭，不会「面板开着、实际没注入」——会话级 `on` 会同时写 `pinned`，下一轮不会被清理打回。
+
+`protectCore: false` 时连没用的核心工具也一起清（fixture 上死 schema 归零），代价是每轮可能少几个常用工具。
 
 ## 兼容
 
@@ -57,5 +131,14 @@ gate: { enabled: true, limit: 5, showInUi: true }  # 群消息门禁（可选）
 
 ```bash
 DSH_CHECKOUT=<checkout> bash scripts/build.sh   # tsc 编译 src → lib
-node tests/gate.test.mjs                        # 44 项断言
+node tests/gate.test.mjs                        # 44 项断言（开关/门禁）
+node tests/cleanup.test.mjs                     # 31 项断言（清理纯函数 + 保护规则 + fail-open + fixture 硬指标）
+node scripts/cleanup-projection.mjs             # 真实会话复跑对比（读阶段一的 JSONL）
+npm run check                                   # tsc --noEmit（无 checkout 时自动找 npx 缓存里的 tsc）
+npm run verify                                  # check + test
 ```
+
+`scripts/build.sh` 在找不到 `$CHECKOUT/node_modules/.bin/tsc` 时会自动退到
+`scripts/tsc.mjs`（依次尝试 `DSH_CHECKOUT` / 本地 `node_modules` / `~/.dsh/npm-cache/_npx` / PATH），
+所以只有运行时 asar 的机器也能编译；`src/types/cordis.d.ts` 提供了 `@deepseek-ai/cordis`
+的 ambient 声明，让 `check` 在缺少 cordis 类型包时仍能给出真实结论。

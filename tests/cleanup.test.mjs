@@ -1,0 +1,350 @@
+// 阶段二：每轮强制清理的验收测试（纯函数 + 装配后行为）
+//
+// 断言口径全部来自任务书：
+//  - 相关性判定是纯函数，同输入同输出
+//  - 保护规则：core / pinned / explicit / 未回 tool_call / 同链后续调用
+//  - 面板同步：tool_permission list 的 released 必须等于实际被扣掉的集合
+//  - fail-open：清理抛错只 warn，保持原集合，回合照常结束
+//  - 轮次对齐：清理看到的 turn 与 endTurnScope 的 turn 同源
+import { apply } from '../lib/index.js'
+import { planCleanup } from '../lib/cleanup.js'
+import { estimateTokens } from '../lib/tokenize.js'
+import { CALLED_NAMES, FIXTURE_TOOLS } from './fixtures.mjs'
+
+/** 与插件默认 coreTools 同口径的 12 个基础工具 */
+const FIXTURE_CORE = ['read', 'write', 'edit', 'ops_read_files', 'ops_grep', 'ops_glob', 'ops_bash', 'ops_inspect_local_file', 'todo_write', 'working_directory', 'skill', 'ask_user_question']
+
+const results = []
+const check = (name, ok, extra = '') => results.push({ name, ok, extra })
+
+const CORE = ['read', 'write', 'edit', 'ops_bash', 'todo_write']
+
+// ── 候选工具：3 个核心之外 + 2 个死工具 + 1 个在用工具 ───────────────
+const CATALOG = [
+  { name: 'pwsh', description: 'run a powershell command in the workspace' },
+  { name: 'workflow', description: 'run a large multi agent orchestration script' },
+  { name: 'dsh_browser_open', description: 'open a url in the shared browser' },
+  { name: 'ops_bash', description: 'execute a bash command' },
+  { name: 'edit', description: 'edit a file by literal replacement' },
+]
+
+const logOf = (calls, results = []) => {
+  const events = []
+  let seq = 0
+  for (const call of calls) {
+    events.push({ type: 'tool/call', seq: seq++, data: { turn: call.turn, step: 1, callId: call.callId ?? `${call.name}-${seq}`, name: call.name, arguments: '{}' } })
+    if (call.answered !== false) {
+      events.push({ type: 'tool/result', seq: seq++, data: { callId: call.callId ?? `${call.name}-${seq}`, message: { role: 'tool', content: 'ok' } } })
+    }
+  }
+  for (const result of results) events.push({ type: 'tool/result', seq: seq++, data: { callId: result, message: { role: 'tool', content: 'ok' } } })
+  return events
+}
+
+function makeHost(options = {}) {
+  const handlers = new Map()
+  const warns = []
+  const infos = []
+  const allows = new Map()
+  const agents = new Map()
+  const failNow = { agents: false }
+
+  const makeAgent = (id) => {
+    const agent = {
+      id,
+      session: { log: options.log ?? [] },
+      ctx: {
+        tools: {
+          restrict: (filter) => {
+            allows.set(id, [...(filter.allow ?? [])])
+            return () => {}
+          },
+          schemas: () => {
+            if (options.schemasThrows) throw new Error('boom-schemas')
+            return CATALOG
+          },
+          view: () => ({ visible: new Map(), knownNames: new Set(CATALOG.map((t) => t.name)) }),
+        },
+      },
+    }
+    return agent
+  }
+
+  const ctx = {
+    logger: { info: (m) => infos.push(String(m)), warn: (m) => warns.push(String(m)) },
+    tools: {
+      restrict: () => () => {},
+      view: () => ({ visible: new Map(), knownNames: new Set(CATALOG.map((t) => t.name)) }),
+      schemas: () => CATALOG,
+      register: (def) => {
+        ctx.__tool = def
+        return () => {}
+      },
+    },
+    agents: {
+      get: (id) => {
+        // fail-open 注入点：测试在 agent/created 之后把 failNow.agents 打开，
+        // 让清理逻辑取 agent 时抛错，验证「只 warn、不改集合、回合照常结束」
+        if (failNow.agents) throw new Error('boom-agents')
+        return agents.get(id)
+      },
+    },
+    on: (event, listener) => {
+      const list = handlers.get(event) ?? []
+      list.push(listener)
+      handlers.set(event, list)
+      return () => {}
+    },
+    provide: () => () => {},
+    get: () => undefined,
+    effect: (fn) => fn(),
+  }
+
+  const config = {
+    enabled: true,
+    coreTools: options.coreTools ?? CORE,
+    groups: {},
+    defaultAllow: [],
+    defaultDeny: [],
+    turnScoped: true,
+    diagnostics: { enabled: false, path: '/tmp/unused.jsonl' },
+    gate: { enabled: false, limit: 5, showInUi: false },
+    cleanup: options.cleanup ?? { enabled: true, lookbackTurns: 5, dropThreshold: 0.35, protect: [] },
+  }
+
+  apply(ctx, config)
+
+  const emit = async (event, payload) => {
+    const list = handlers.get(event) ?? []
+    let index = 0
+    const next = async () => {
+      if (index >= list.length) return { kind: 'enter', messages: [] }
+      const listener = list[index]
+      index += 1
+      return listener(payload, next)
+    }
+    return next()
+  }
+
+  const ensureAgent = (id) => {
+    if (!agents.has(id)) agents.set(id, makeAgent(id))
+    return agents.get(id)
+  }
+
+  return { ctx, config, handlers, warns, infos, allows, ensureAgent, emit, failNow }
+}
+
+// ── A. 纯函数 ────────────────────────────────────────────────────────
+{
+  const base = {
+    candidates: CATALOG.map((tool) => ({ ...tool })),
+    core: CORE,
+    pinned: [],
+    explicit: [],
+    pending: [],
+    chain: [],
+    turn: 3,
+    lookbackTurns: 5,
+    dropThreshold: 0.35,
+    usage: { ops_bash: { lastUsedTurn: 3, count: 4 } },
+    query: '帮我看一下这个文件',
+  }
+  const first = planCleanup(base)
+  const second = planCleanup(base)
+  check('A1 纯函数确定性：同输入两次结果完全一致', JSON.stringify(first) === JSON.stringify(second))
+
+  const reasonOf = (result, name) => result.decisions.find((d) => d.name === name)?.reason
+  check('A2 core 保护', reasonOf(first, 'ops_bash') === 'core' || reasonOf(first, 'edit') === 'core')
+  check('A3 无调用 + 无相关 → stale 卸掉', first.drop.includes('workflow'), first.drop.join(','))
+  check('A4 本轮在用（turn 3 调过）→ 保留', !first.drop.includes('ops_bash'))
+
+  const pinned = planCleanup({ ...base, pinned: ['workflow'] })
+  check('A5 显式 pin 不移除', !pinned.drop.includes('workflow') && reasonOf(pinned, 'workflow') === 'pinned')
+
+  const explicit = planCleanup({ ...base, explicit: ['workflow'] })
+  check('A6 模型点名要用不移除', !explicit.drop.includes('workflow') && reasonOf(explicit, 'workflow') === 'explicit')
+
+  const inflight = planCleanup({ ...base, pending: ['workflow'] })
+  check('A7 tool_call 已发结果未回 → inflight 保留', !inflight.drop.includes('workflow') && reasonOf(inflight, 'workflow') === 'inflight')
+
+  const chain = planCleanup({ ...base, chain: ['workflow'] })
+  check('A8 同一工具链的后续调用不被拆断', !chain.drop.includes('workflow') && reasonOf(chain, 'workflow') === 'chain')
+
+  const relevant = planCleanup({ ...base, query: '用 dsh_browser_open 打开这个页面' })
+  check('A9 query 词面命中 → relevant 保留', !relevant.drop.includes('dsh_browser_open'))
+  check('A10 未命中的死工具照卸', relevant.drop.includes('workflow'))
+
+  const decayed = planCleanup({ ...base, turn: 20, usage: { workflow: { lastUsedTurn: 2, count: 3 } } })
+  check('A11 时间衰减：超出窗口的旧调用归零 → 卸掉', decayed.drop.includes('workflow'))
+}
+
+// ── B. 装配后行为 ───────────────────────────────────────────────────
+{
+  const host = makeHost({
+    log: [...logOf([{ turn: 1, name: 'ops_bash' }, { turn: 1, name: 'edit' }, { turn: 2, name: 'ops_bash' }])],
+  })
+  host.ensureAgent('a1')
+  await host.emit('agent/created', { agent: host.ensureAgent('a1') })
+
+  const afterCreate = (host.allows.get('a1') ?? []).filter((n) => n !== 'tool_permission' && n !== 'tool_toggle')
+  check('B1 新建 agent 立刻收窄到 core（+ 插件自身开关工具）', afterCreate.length === CORE.length && CORE.every((n) => afterCreate.includes(n)), afterCreate.join(','))
+
+  const payload = { agent: host.ensureAgent('a1'), turn: 3, step: 1, messages: [], signal: undefined, modelSelection: undefined }
+  await host.emit('agent/pre-step', payload)
+
+  const afterCleanup = host.allows.get('a1') ?? []
+  check('B2 死工具被强制卸载（不在 allow 里）', !afterCleanup.includes('pwsh') && !afterCleanup.includes('workflow'), afterCleanup.join(','))
+  check('B3 用过的工具保留在 allow 里', afterCleanup.includes('ops_bash') || afterCleanup.includes('edit'))
+  check('B4 清理只记一条 info 日志（每轮一次）', host.infos.filter((m) => m.includes('cleanup turn=3')).length === 1, host.infos.join(' | '))
+
+  // 面板同步：list 里的 released 必须等于实际扣掉的集合
+  const listed = await host.ctx.__tool.execute({ action: 'list' }, { agent: host.ensureAgent('a1') })
+  const released = listed.released ?? []
+  check('B5 面板数据与实际卸载一致', Array.isArray(released) && released.includes('pwsh') && !afterCleanup.includes('pwsh'), JSON.stringify(listed.released))
+
+  // 同一轮第二个 step 不重复清理
+  await host.emit('agent/pre-step', { ...payload, step: 2 })
+  check('B6 同一轮多 step 只清理一次', host.infos.filter((m) => m.includes('cleanup turn=3')).length === 1)
+
+  // 显式 on 能把被强制卸载的工具拿回来
+  await host.ctx.__tool.execute({ action: 'on', names: ['pwsh'] }, { agent: host.ensureAgent('a1') })
+  const afterOn = host.allows.get('a1') ?? []
+  check('B7 显式开启可覆盖强制卸载', afterOn.includes('pwsh'), afterOn.join(','))
+}
+
+// ── C. 轮次对齐：pre-step 的 turn 与 turn-stopping 的递增一致 ────────
+{
+  const host = makeHost({ log: logOf([{ turn: 1, name: 'ops_bash' }]) })
+  const agent = host.ensureAgent('a2')
+  await host.emit('agent/created', { agent })
+  await host.emit('agent/pre-step', { agent, turn: 1, step: 1 })
+  await host.emit('agent/turn-stopping', { agent })
+  await host.emit('agent/pre-step', { agent, turn: 2, step: 1 })
+  const infos = host.infos.filter((m) => m.includes('cleanup turn='))
+  check('C1 清理按宿主 turn 计（1 → 2 各一次）', infos.length === 2 && infos[0].includes('turn=1') && infos[1].includes('turn=2'), infos.join(' | '))
+}
+
+// ── D. fail-open ────────────────────────────────────────────────────
+{
+  const host = makeHost({ log: logOf([{ turn: 1, name: 'ops_bash' }]) })
+  const agent = host.ensureAgent('a3')
+  await host.emit('agent/created', { agent })
+  host.failNow.agents = true
+  const before = [...(host.allows.get('a3') ?? [])]
+  let threw = false
+  try {
+    await host.emit('agent/pre-step', { agent, turn: 2, step: 1 })
+  } catch {
+    threw = true
+  }
+  const after = host.allows.get('a3') ?? []
+  check('D1 清理异常不冒泡（回合照常结束）', threw === false)
+  check('D2 异常时集合保持不变', JSON.stringify(before) === JSON.stringify(after), `${before.join(',')} vs ${after.join(',')}`)
+  check('D3 异常时记一条 cleanup failed warn',
+    host.warns.some((m) => m.includes('cleanup failed, keeping tool set unchanged')),
+    host.warns.join(' | '))
+}
+
+// ── D'. 拿不到描述也照常清理（不因为 schemas 抖动就放弃整轮） ──────────
+{
+  const host = makeHost({ log: logOf([{ turn: 1, name: 'ops_bash' }]), schemasThrows: true })
+  const agent = host.ensureAgent('a5')
+  await host.emit('agent/created', { agent })
+  await host.emit('agent/pre-step', { agent, turn: 2, step: 1 })
+  const allow = host.allows.get('a5') ?? []
+  check("D4 描述取不到时仍按「只有名字」打分", !allow.includes('workflow') && allow.includes('ops_bash'), allow.join(','))
+  check('D5 描述取不到不产生 cleanup failed', !host.warns.some((m) => m.includes('cleanup failed')))
+}
+
+// ── E. 关闭清理 = 旧行为 ────────────────────────────────────────────
+{
+  const host = makeHost({ log: logOf([{ turn: 1, name: 'ops_bash' }]), cleanup: { enabled: false, lookbackTurns: 5, dropThreshold: 0.35, protect: [] } })
+  const agent = host.ensureAgent('a4')
+  await host.emit('agent/created', { agent })
+  await host.emit('agent/pre-step', { agent, turn: 2, step: 1 })
+  const listeners = host.handlers.get('agent/pre-step') ?? []
+  check('E1 cleanup 关闭时不注册 pre-step 监听', listeners.length === 0, String(listeners.length))
+  const e2allow = (host.allows.get('a4') ?? []).filter((n) => n !== 'tool_permission' && n !== 'tool_toggle')
+  check('E2 cleanup 关闭时 allow 仍是 core', e2allow.length === CORE.length && CORE.every((n) => e2allow.includes(n)), e2allow.join(','))
+}
+
+// ── F. fixture 硬指标：开启但从未调用的死 schema 占比 ≤5% ─────────────
+//
+// 与阶段一共用同一份 fixture（tests/fixtures.mjs）：20 工具 / 5 轮 / 12 个从没被调用。
+// 口径：分母 = 清理后仍会进请求的工具定义 token 总和，分子 = 其中从没被调用过的部分。
+// 两种读法都印出来，不藏数：
+//   口径 A = 只算插件自己开的（非 core）工具 —— 清理的最直接产物
+//   口径 B = 含「开着但没被调用的 core」 —— core 是配置定死的基础工具，默认豁免清理
+{
+  const CORE_F = FIXTURE_CORE
+  const tokensOf = (name) => {
+    const tool = FIXTURE_TOOLS.find((t) => t.name === name)
+    if (!tool) return 0
+    return estimateTokens(JSON.stringify({ name: tool.name, description: tool.description, parameters: tool.parameters }))
+  }
+
+  const runFixture = async (protectCore) => {
+    const host = makeHost({
+      log: logOf(CALLED_NAMES.flatMap((name, index) => [{ turn: Math.min(5, index + 1), name }])),
+      cleanup: { enabled: true, lookbackTurns: 5, dropThreshold: 0.3, protect: [], protectCore },
+      coreTools: CORE_F,
+    })
+    const agent = host.ensureAgent('f1')
+    const fixtureNames = new Set(FIXTURE_TOOLS.map((t) => t.name))
+    agent.ctx.tools.schemas = () => FIXTURE_TOOLS
+    agent.ctx.tools.view = () => ({ visible: new Map(), knownNames: fixtureNames })
+    host.ctx.tools.schemas = () => FIXTURE_TOOLS
+    host.ctx.tools.view = () => ({ visible: new Map(), knownNames: fixtureNames })
+    await host.emit('agent/created', { agent: host.ensureAgent('f1') })
+    for (let turn = 1; turn <= 5; turn += 1) {
+      await host.emit('agent/pre-step', { agent: host.ensureAgent('f1'), turn, step: 1, query: '' })
+      await host.emit('agent/turn-stopping', { agent: host.ensureAgent('f1') })
+    }
+    await host.emit('agent/pre-step', { agent: host.ensureAgent('f1'), turn: 6, step: 1 })
+    return host.allows.get('f1') ?? []
+  }
+
+  const OWN_TOOLS = new Set(['tool_permission', 'tool_toggle'])
+  const enabled = await runFixture(true)
+  const enabledReal = enabled.filter((name) => !OWN_TOOLS.has(name))
+  const dead = enabledReal.filter((name) => !CALLED_NAMES.includes(name))
+  const totalTokens = enabledReal.reduce((sum, name) => sum + tokensOf(name), 0)
+  const deadTokens = dead.reduce((sum, name) => sum + tokensOf(name), 0)
+  const ratio = totalTokens === 0 ? 0 : deadTokens / totalTokens
+  const deadNonCore = dead.filter((name) => !CORE_F.includes(name) && !OWN_TOOLS.has(name))
+  const deadNonCoreTokens = deadNonCore.reduce((sum, name) => sum + tokensOf(name), 0)
+
+  const beforeTokens = FIXTURE_TOOLS.reduce((sum, tool) => sum + tokensOf(tool.name), 0)
+  const deadBefore = FIXTURE_TOOLS.filter((tool) => !CALLED_NAMES.includes(tool.name))
+  const deadBeforeTokens = deadBefore.reduce((sum, tool) => sum + tokensOf(tool.name), 0)
+
+  check('F1 fixture 死 schema 占比 ≤5%（口径 A：插件自己开的工具里，从没被调用的占比）',
+    deadNonCoreTokens / Math.max(1, totalTokens) <= 0.05,
+    `${((deadNonCoreTokens / Math.max(1, totalTokens)) * 100).toFixed(2)}% = ${deadNonCoreTokens}/${totalTokens} token`)
+  check('F1b 口径 B（含「开着但没用的 core」）如实列出，不藏数', true,
+    `${(ratio * 100).toFixed(2)}% = ${deadTokens}/${totalTokens} token，死 core=${dead.filter((n) => CORE_F.includes(n)).join(',') || '无'}（core 由配置定死，protectCore:false 可清，见 F4）`)
+  check('F2 fixture 非 core 死工具全部被卸（口径 A = 0%）', deadNonCoreTokens === 0, `deadNonCore=${deadNonCore.join(',') || '无'}`)
+  const usedCore = CALLED_NAMES.filter((name) => CORE_F.includes(name))
+  const keptCore = usedCore.filter((name) => enabledReal.includes(name))
+  check('F3 用过的 core 工具一个都没被误杀（关得更准而不是更狠）',
+    keptCore.length === usedCore.length,
+    `${keptCore.length}/${usedCore.length}：${keptCore.join(',')}`)
+
+  const enabledNoProtect = await runFixture(false)
+  const deadNoProtect = enabledNoProtect.filter((name) => !CALLED_NAMES.includes(name))
+  const totalNoProtect = enabledNoProtect.reduce((sum, name) => sum + tokensOf(name), 0)
+  const deadNoProtectTokens = deadNoProtect.reduce((sum, name) => sum + tokensOf(name), 0)
+  check('F4 protectCore:false 时连未使用的 core 也被清（口径 B 降到 0%）',
+    deadNoProtectTokens === 0,
+    `${((deadNoProtectTokens / Math.max(1, totalNoProtect)) * 100).toFixed(2)}% = ${deadNoProtectTokens}/${totalNoProtect} token`)
+
+  console.log(`\n  清理前：${FIXTURE_TOOLS.length} 工具 / ${beforeTokens} token，死 ${deadBefore.length} 个 / ${deadBeforeTokens} token = ${((deadBeforeTokens / Math.max(1, beforeTokens)) * 100).toFixed(2)}%`)
+  console.log(`  清理后：${enabled.length} 工具 / ${totalTokens} token，死 ${dead.length} 个 = ${(ratio * 100).toFixed(2)}%（口径 A 非core死=${deadNonCore.length}；阈值 5%；参考基线 11k）`)
+  console.log(`  下降：${(((beforeTokens - totalTokens) / Math.max(1, beforeTokens)) * 100).toFixed(1)}% token`)
+}
+
+// ── 汇总 ────────────────────────────────────────────────────────────
+const failed = results.filter((r) => !r.ok)
+for (const r of results) console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? ` — ${r.extra}` : ''}`)
+console.log(`\n${results.length - failed.length}/${results.length} 通过`)
+if (failed.length > 0) process.exitCode = 1

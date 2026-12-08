@@ -1,0 +1,118 @@
+/**
+ * 诊断埋点：把「每次请求组装完成的工具定义」按行记进 JSONL。
+ *
+ * 设计约束（都来自任务书）：
+ *  - 关闭时零额外开销：调用方在 disabled 时**根本不构造**本模块的实例，
+ *    也不做 schema 深拷贝/序列化（构造点在 src/index.ts 的 apply 里）。
+ *  - 只存 query 的长度与哈希，不存原文。
+ *  - 估算函数只有 `estimateTokens()` 一个（见 src/tokenize.ts），标识写进每条记录。
+ *  - 写失败不抛：一条 warn，之后不再重试，避免每轮刷屏。
+ *
+ * 记录口径说明（很重要，报告按它算占比）：
+ *  `enabledTools` = 本步真正进入模型请求的定义集合（宿主 `tools.schemas(agent)`），
+ *  与 `restrict()` 过滤后的 `view().visible` 同源；`estimatedDefinitionTokens`
+ *  是对 `{name, description, parameters}` 这个模型可见投影做的 chars/4 估算。
+ */
+import { appendFileSync, mkdirSync } from 'node:fs'
+import { dirname } from 'node:path'
+import { estimateTokens, TOKEN_ESTIMATOR } from './tokenize.js'
+
+/** 一个工具的模型可见定义及其 token 估算 */
+export type ToolTokenEntry = {
+  name: string
+  estimatedDefinitionTokens: number
+}
+
+/** 一行 JSONL：一次请求（一步）的完整画像 */
+export type ToolUsageRecord = {
+  /** 写入时刻（ms）。清理逻辑不许读 wall clock，但诊断排序需要时间戳 */
+  ts: number
+  sessionId: string
+  /** 会话内第几轮（用户消息计数，从 1 开始） */
+  turn: number
+  /** 本轮内第几步（宿主 pre-step 的 step 序号，可能缺省） */
+  step?: number
+  /** 本轮用户输入的长度（不存原文） */
+  queryLen: number
+  /** 本轮用户输入的 sha256 前 16 位（不存原文） */
+  queryHash: string
+  /** 本步进入请求的工具定义（按 token 降序） */
+  enabledTools: ToolTokenEntry[]
+  /** 定义 token 总计（与 11k 基线同口径） */
+  toolDefinitionTokens: number
+  /** 本轮已被模型调用的工具名（去重、按首次出现顺序） */
+  calledThisTurn: string[]
+  /** 本会话跨轮累计调用次数 */
+  callCountTotal: number
+  /** 每个工具在本会话的累计调用次数（报告用来判定死 schema） */
+  callCounts: Record<string, number>
+  /** 估算器标识，报告据此拒绝混口径数据 */
+  estimator: string
+}
+
+export type DiagnosticsOptions = {
+  /** JSONL 落盘路径（可为相对路径，相对进程 cwd） */
+  path: string
+  /** 失败时上报（插件里传 ctx.logger.warn，前缀由调用方统一） */
+  warn: (message: string) => void
+  /** 时间源，测试可注入 */
+  now?: () => number
+}
+
+export type Diagnostics = {
+  readonly path: string
+  /** 追加一行；内部 try/catch，失败只 warn 一次 */
+  record(entry: Omit<ToolUsageRecord, 'ts' | 'estimator'>): void
+  /** 已写入行数（测试断言用） */
+  count(): number
+  /** 首次写入时才知道的真实路径（绝对化后的） */
+  resolvedPath(): string
+}
+
+export function createDiagnostics(options: DiagnosticsOptions): Diagnostics {
+  const { path, warn } = options
+  const now = options.now ?? (() => Date.now())
+  let ready = false
+  let broken = false
+  let written = 0
+
+  const ensureDir = (): void => {
+    if (ready) return
+    mkdirSync(dirname(path), { recursive: true })
+    ready = true
+  }
+
+  return {
+    path,
+    resolvedPath: () => path,
+    count: () => written,
+    record(entry) {
+      if (broken) return
+      try {
+        ensureDir()
+        const line = JSON.stringify({ ...entry, ts: now(), estimator: TOKEN_ESTIMATOR })
+        appendFileSync(path, `${line}\n`, 'utf8')
+        written += 1
+      } catch (error) {
+        broken = true
+        warn(`写入诊断 JSONL 失败，已停止埋点：${String(error)}`)
+      }
+    },
+  }
+}
+
+/** 把工具定义投影估算成条目（供 index.ts 与测试共用，保证口径一致） */
+export function tokensOfDefinition(definition: {
+  name: string
+  description?: unknown
+  parameters?: unknown
+}): ToolTokenEntry {
+  return {
+    name: definition.name,
+    estimatedDefinitionTokens: estimateTokens({
+      name: definition.name,
+      description: definition.description,
+      parameters: definition.parameters,
+    }),
+  }
+}

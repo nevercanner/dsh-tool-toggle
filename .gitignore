@@ -4,3 +4,8 @@ node_modules/
 
 # 本地改动备份
 *.bak-*
+
+# 诊断产物（JSONL 只在本机 accumulate，不进仓库）
+diagnostics/
+# 宿主源码提取/探针（一次性排查用）
+_diag/
