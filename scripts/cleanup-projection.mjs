@@ -5,9 +5,9 @@
  * 输入：阶段一在真实会话里落下的 diagnostics/real-session-tool-usage.jsonl
  * （一行一次请求：enabledTools[] 带每工具 estimatedDefinitionTokens、calledThisTurn、callCountTotal）。
  *
- * 输出：清理前 vs 清理后的工具定义 token、死 schema 占比，并给两种口径：
- *   口径 A  protectCore=true  —— 用过的 + 配置里的 core（默认推荐，保守）
- *   口径 B  protectCore=false —— 只有用过的（激进，死 schema 归零）
+ * 输出：清理前 vs 清理后的工具定义 token、死 schema 占比，两行对照：
+ *   默认（v0.3）      coreTools 4 个 + protectCore:false —— 没在用的 core 也清
+ *   对照（旧默认）    coreTools 12 个 + protectCore:true —— core 全常开
  *
  * 说明与边界（别把估算当实测）：
  *  - 这里的「用过」= callCountTotal > 0，比清理逻辑更宽松：清理按 lookbackTurns 衰减，
