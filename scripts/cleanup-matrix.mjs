@@ -113,7 +113,7 @@ export function collectSession(text) {
 }
 
 /** 单格：按 header 顺序重放 */
-export function runCell(session, { dropThreshold, chainTurns, lookbackTurns = 5 }) {
+export function runCell(session, { dropThreshold, chainTurns, lookbackTurns = 5, chainAutoTurns = 0 }) {
   const usage = new Map()
   const perHeader = []
   let cursor = -1
@@ -136,8 +136,11 @@ export function runCell(session, { dropThreshold, chainTurns, lookbackTurns = 5 
     const pending = [...new Set(session.calls
       .filter((call) => call.resultSeq === undefined && call.turn > 0 && turn - call.turn <= PENDING_EXPIRY_TURNS && turn >= call.turn)
       .map((call) => call.name))]
-    // 3) chain：上一轮 / 本轮的调用（chainTurns=0 时为空 —— 2×2 的变量）
-    const chain = chainTurns > 0
+    // 3) chain：上一轮 / 本轮的调用（chainTurns=0 时为空 —— 2×2 的变量）。
+    //    chainAutoTurns>0：前 N 轮不启用 chain（模拟「turns ≥ N 才自动开 chain」的
+    //    运行时推荐——state.turns 代理 header 轮次），N 轮起才按 chainTurns 保护。
+    const useChain = chainAutoTurns <= 0 || turn >= chainAutoTurns
+    const chain = useChain && chainTurns > 0
       ? [...new Set(session.calls.filter((call) => call.turn > 0 && turn - call.turn <= chainTurns && call.turn <= turn).map((call) => call.name))]
       : []
 
@@ -194,6 +197,7 @@ export function runCell(session, { dropThreshold, chainTurns, lookbackTurns = 5 
   return {
     dropThreshold,
     chainTurns,
+    chainAutoTurns,
     requests: perHeader.length,
     tokens: perHeader.reduce((sum, row) => sum + row.tokens, 0),
     finalDeadRatio: last ? last.dead / Math.max(1, last.enabled) : 0,
@@ -253,6 +257,7 @@ function main(argv) {
   let thresholds = [0.3, 0.5]
   let chains = [0, 1]
   let lookback = 5
+  let chainAutoTurns = 0
   let json = false
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
@@ -260,9 +265,10 @@ function main(argv) {
     else if (arg === '--drop-threshold') thresholds = parseList(argv[++i], thresholds)
     else if (arg === '--chain-turns') chains = parseList(argv[++i], chains)
     else if (arg === '--lookback') lookback = Number(argv[++i])
+    else if (arg === '--chain-auto-turns') chainAutoTurns = Number(argv[++i])
     else if (arg === '--json') json = true
     else if (arg === '--help' || arg === '-h') {
-      console.log('usage: node scripts/cleanup-matrix.mjs --session <file> [--session <file>] [--drop-threshold 0.3,0.5] [--chain-turns 0,1] [--lookback 5] [--json]')
+      console.log('usage: node scripts/cleanup-matrix.mjs --session <file> [--session <file>] [--drop-threshold 0.3,0.5] [--chain-turns 0,1] [--chain-auto-turns 30] [--lookback 5] [--json]')
       return 0
     } else { console.error(`未知参数：${arg}`); return 2 }
   }
@@ -275,9 +281,9 @@ function main(argv) {
     const cells = []
     for (const dropThreshold of thresholds) {
       for (const chainTurns of chains) {
-        const cell = runCell(session, { dropThreshold, chainTurns, lookbackTurns: lookback })
+        const cell = runCell(session, { dropThreshold, chainTurns, lookbackTurns: lookback, chainAutoTurns })
         // 断言一：同输入同输出（纯函数复跑）
-        const again = runCell(session, { dropThreshold, chainTurns, lookbackTurns: lookback })
+        const again = runCell(session, { dropThreshold, chainTurns, lookbackTurns: lookback, chainAutoTurns })
         if (JSON.stringify(cell) !== JSON.stringify(again)) throw new Error(`非确定性：${path} ${dropThreshold}/${chainTurns}`)
         cells.push(cell)
       }
@@ -289,6 +295,7 @@ function main(argv) {
     for (const threshold of thresholds) {
       const withChain = cells.find((cell) => cell.dropThreshold === threshold && cell.chainTurns === 1);
       const noChain = cells.find((cell) => cell.dropThreshold === threshold && cell.chainTurns === 0);
+      if (!withChain || !noChain) continue; // 只跑了一条 chain（如 --chain-turns 2）时无从配对，跳过而不是崩
       withChain.perHeader.forEach((row, index) => {
         const other = noChain.perHeader[index];
         if (!other) throw new Error(`行列数不一致：${path} ${threshold}`);
@@ -312,6 +319,7 @@ function main(argv) {
       cells: entry.cells.map((cell) => ({
         dropThreshold: cell.dropThreshold,
         chainTurns: cell.chainTurns,
+        chainAutoTurns: cell.chainAutoTurns,
         requests: cell.requests,
         tokens: cell.tokens,
         finalDeadRatio: cell.finalDeadRatio,

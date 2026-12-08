@@ -292,6 +292,7 @@ npm run tools:matrix -- --session <会话.zstd 或 .jsonl> [--session <第二个
    `list_agents`、`subagent_fork`、`tool_permission`）在整段会话里从没被调用 ——
    它们的词面与 query 有重叠，0.3 阈值下判为 relevant。**这不是清理失灵，是「词面相关」
    这条规则在阈值低时的固有代价**；把默认阈值提到 0.5 就能到 0%。
+5. **chain 半径在巨会话上的边际收益已实测（2026-12-09，`--chain-auto-turns` 测量）**：巨会话逐轮均非 core 死 schema 的**地板 ≈19%**——`0.5` 阈值下 chain 0/1/2/3 分别 20.71% / 19.80% / 19.42% / 19.08%，半径从 1 扩到 3 只多压 0.72pp；`--chain-auto-turns 30`（前 30 轮不启用 chain，模拟「turns ≥ 30 才自动开」）比全程 chain 还略差（chain=2：19.74% vs 19.42%）。结论：**巨会话的地板由「本轮新接入、还没被调用」的工具决定，chain 半径不是瓶颈，chain 自动推荐的收益上限 ~1pp**——T3 的 20% 门槛维持，但余量按推荐 N=3 的 19.08% 只有 0.92pp，判读时注意。
 4. **巨型会话 85 个 header 里有 1 个 236k token 的 MCP 尖峰**（`mcp__rea__*` 一次性接入
    207 个工具、下一轮又全部撤掉），那是宿主侧 connect/disconnect，不是本插件能消掉的，
    所以看「逐轮平均」而不是「峰值」。
