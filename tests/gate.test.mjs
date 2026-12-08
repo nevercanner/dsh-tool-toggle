@@ -1,6 +1,6 @@
 // 门禁 + 发送侧收敛的真实产物测试：装配 lib/index.js 与 dsh-pipeline-bot/lib/deliver.js
 import { apply } from '../lib/index.js'
-import { deliver } from '../../../dsh-plugins/dsh-pipeline-bot/lib/deliver.js'
+import { deliver } from '../../dsh-pipeline-bot/lib/deliver.js'
 
 const results = []
 const check = (name, ok, extra = '') => results.push({ name, ok, extra })
@@ -30,6 +30,7 @@ function makeHost(gateConfig) {
   }
 
   const ctx = {
+    __allTools: [],
     logger: { info: () => {}, warn: () => {} },
     tools: {
       restrict: () => () => {},
@@ -37,6 +38,7 @@ function makeHost(gateConfig) {
       schemas: () => [],
       register: (def) => {
         ctx.__tool = def
+        ctx.__allTools.push(def)
         return () => {}
       },
     },
@@ -192,7 +194,46 @@ function makeHost(gateConfig) {
   const offOut = await tool.execute({ action: 'off', names: ['read'] }, { agent: { id: 'a1', ctx: host.ctx } })
   check('6h off 可执行且不抛错', offOut.note.includes('core=12'))
   const resetOut = await tool.execute({ action: 'reset' }, { agent: { id: 'a1', ctx: host.ctx } })
-  check('6i reset 后 extra=0', resetOut.note.includes('extra=0'))
+  check('6i reset 后会话/本轮/policy 全清空',
+    resetOut.policy.sessionOpened.length === 0 && resetOut.policy.sessionClosed.length === 0 &&
+    resetOut.turn.opened.length === 0 && resetOut.turn.closed.length === 0 &&
+    resetOut.policy.allow.length === 0 && resetOut.policy.deny.length === 0)
+}
+
+// ── 6z) tool_permission：每轮默认工具 + 临时打开 ──
+{
+  const host = makeHost()
+  const a = host.ensureAgent('a1')
+  host.fire('agent/created', { agent: a })
+  const tools = host.ctx.__allTools
+  const perm = tools.find((t) => t.name === 'tool_permission')
+  const toggle = tools.find((t) => t.name === 'tool_toggle')
+  check('6z1 同时注册 tool_permission 与 tool_toggle', perm !== undefined && toggle !== undefined)
+  check('6z2 两者执行体一致（同一实现对象）', perm?.execute === toggle?.execute)
+
+  const exec = { agent: { id: 'a1', ctx: host.ctx } }
+  const p1 = await perm.execute({ action: 'policy', allow: ['dsh_browser_'], deny: ['web_search'] }, exec)
+  check('6z3 policy 写入默认允许/禁止',
+    p1.policy.allow.includes('dsh_browser_') && p1.policy.deny.includes('web_search'))
+
+  const t1 = await perm.execute({ action: 'on', names: ['agent_teams_send_message'] }, exec)
+  check('6z4 scope 默认=turn：进本轮临时打开', t1.turn.opened.includes('agent_teams_send_message') && t1.policy.sessionOpened.length === 0)
+
+  const s1 = await perm.execute({ action: 'on', names: ['ops_grep'], scope: 'session' }, exec)
+  check('6z5 scope=session：进会话级', s1.policy.sessionOpened.includes('ops_grep'))
+
+  // 一轮结束 → 本轮临时项回收，会话级保留
+  host.fire('agent/turn-stopping', { agent: a })
+  const after = await perm.execute({ action: 'list' }, exec)
+  check('6z6 轮末回收临时项、保留会话项',
+    after.turn.opened.length === 0 && after.turn.number === 1 && after.policy.sessionOpened.includes('ops_grep'))
+  check('6z7 每轮回收标记可见', after.turn.scoped === true)
+
+  const d1 = await perm.execute({ action: 'off', names: ['ops_bash'] }, exec)
+  check('6z8 临时禁止单独记账', d1.turn.closed.includes('ops_bash'))
+  host.fire('agent/turn-stopping', { agent: a })
+  const after2 = await perm.execute({ action: 'list' }, exec)
+  check('6z9 轮末临时禁止同样回收', after2.turn.closed.length === 0)
 }
 
 // ── 7) 发送侧收敛：dsh-pipeline-bot 的 deliver() 走门禁 ──

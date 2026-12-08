@@ -59,6 +59,19 @@ export const Config = z.object({
       jobs: ['ops_bash'],
     }),
   /**
+   * 每轮默认：不需要任何调用就生效的允许/禁止清单（模式串，支持 name、prefix*、prefix_）。
+   *
+   * 与 `tool_permission` 的会话级默认叠加，优先级：禁止 > 允许 > coreTools。
+   */
+  defaultAllow: z.array(z.string()).default([]),
+  defaultDeny: z.array(z.string()).default([]),
+  /**
+   * 临时打开/禁止是否只作用于**当前一轮**：
+   * true（默认）—— 本轮结束后自动回收，下一轮回到默认集合；
+   * false —— 临时操作等同会话级操作，直到手动 reset。
+   */
+  turnScoped: z.boolean().default(true),
+  /**
    * 群消息门禁：同一 agent 内把群消息**串行化**，处理一条再接一条。
    *
    * 为什么需要：宿主 `Inbox.claim()` 会把 `next-step` 目标的消息在**同一轮**
@@ -80,6 +93,9 @@ export interface PluginConfig {
   enabled: boolean
   coreTools: string[]
   groups: Record<string, string[]>
+  defaultAllow: string[]
+  defaultDeny: string[]
+  turnScoped: boolean
   gate: { enabled: boolean; limit: number; showInUi: boolean }
 }
 
@@ -103,8 +119,20 @@ type AppContext = Context & {
 
 /** 每个 agent 一个开关状态 */
 type AgentState = {
-  /** 为空 = 用 coreTools 默认集合；非空 = 显式集合 */
+  /** 会话级追加（tool_permission scope:"session" 的 on） */
   extra: Set<string>
+  /** 会话级禁止（scope:"session" 的 off / policy 的 deny） */
+  denied: Set<string>
+  /** 会话级默认允许（policy allow），每轮都生效 */
+  policyAllow: Set<string>
+  /** 会话级默认禁止（policy deny），每轮都生效且压过允许 */
+  policyDeny: Set<string>
+  /** 本轮临时打开（默认，下一轮自动回收） */
+  turnExtra: Set<string>
+  /** 本轮临时禁止 */
+  turnDenied: Set<string>
+  /** 已结束的轮数（自增，仅用于展示"这是第几轮） */
+  turns: number
   /** 当前生效的 restrict disposer */
   dispose?: () => void
   /** 上次编译出的 allow 集合（变了才重建，避免无谓的 tools/change 抖动） */
@@ -345,11 +373,15 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
   }
 
   ctx.on('agent/turn-stopping', ({ agent }: { agent: { id: string } }) => {
-    if (agent) finishTurn(agent.id)
+    if (!agent) return
+    endTurnScope(agent.id)
+    finishTurn(agent.id)
   })
 
   ctx.on('agent/status', (payload: { agent?: { id: string }; status?: string }) => {
-    if (payload?.agent && payload.status === 'idle') finishTurn(payload.agent.id)
+    if (!payload?.agent || payload.status !== 'idle') return
+    endTurnScope(payload.agent.id)
+    finishTurn(payload.agent.id)
   })
 
   /**
@@ -409,14 +441,54 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     return out
   }
 
+  const knownOf = (agentId: string): Set<string> => {
+    const agent = ctx.agents?.get?.(agentId)
+    return agent ? ctx.tools.view(agent).knownNames : new Set<string>()
+  }
+
+  /**
+   * 把一条条目展开成具体工具名：精确名 / `prefix*` / `prefix_` / `@scope/` / `group:xxx`。
+   * 前缀与分组都按「该 agent 已知的工具名」展开，所以写 `dsh_browser_` 能一次命中整组浏览器工具。
+   */
+  const expandEntries = (agentId: string, entries: Iterable<string>, known: Set<string>): string[] => {
+    const out: string[] = []
+    for (const entry of entries) {
+      if (entry.startsWith('group:')) {
+        out.push(...expandGroup(agentId, entry.slice(6)))
+      } else if (entry.endsWith('*') || entry.endsWith('_') || entry.startsWith('@')) {
+        for (const name of known) if (matchesTool(name, entry)) out.push(name)
+      } else {
+        out.push(entry)
+      }
+    }
+    return out
+  }
+
+  /**
+   * 编译一个 agent 当前的放行集合。
+   *
+   * 优先级：**禁止**（config.defaultDeny / policyDeny / denied / turnDenied）
+   *       > **允许**（coreTools / defaultAllow / policyAllow / extra / turnExtra）。
+   * 禁止用模式串匹配，所以 `off` 一次就能关掉一组同前缀的工具。
+   */
   const compile = (agentId: string, state: AgentState): string[] => {
-    const allow = new Set<string>(config.coreTools)
-    for (const name of state.extra) allow.add(name)
-    // 展开 extra 里可能存的分组标记，例如 "group:rea"
-    for (const entry of state.extra) {
-      if (!entry.startsWith('group:')) continue
-      allow.delete(entry)
-      for (const n of expandGroup(agentId, entry.slice(6))) allow.add(n)
+    const known = knownOf(agentId)
+    const allow = new Set<string>(config.coreTools ?? [])
+    const allowEntries = new Set<string>([
+      ...(config.defaultAllow ?? []),
+      ...state.policyAllow,
+      ...state.extra,
+      ...state.turnExtra,
+    ])
+    for (const name of expandEntries(agentId, allowEntries, known)) allow.add(name)
+    const denyPatterns = [
+      ...(config.defaultDeny ?? []),
+      ...state.policyDeny,
+      ...state.denied,
+      ...state.turnDenied,
+    ]
+    for (const name of [...allow]) {
+      if (denyPatterns.some((pattern) => matchesTool(name, pattern))) allow.delete(name)
     }
     return [...allow].sort()
   }
@@ -443,10 +515,34 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
   const stateOf = (agentId: string): AgentState => {
     let state = states.get(agentId)
     if (!state) {
-      state = { extra: new Set<string>() }
+      state = {
+        extra: new Set<string>(),
+        denied: new Set<string>(),
+        policyAllow: new Set<string>(),
+        policyDeny: new Set<string>(),
+        turnExtra: new Set<string>(),
+        turnDenied: new Set<string>(),
+        turns: 0,
+      }
       states.set(agentId, state)
     }
     return state
+  }
+
+  /**
+   * 一轮结束：把**临时打开/临时禁止**回收，下一轮回到会话默认。
+   *
+   * 这是 `tool_permission`「每轮默认工具」的实现点：临时操作只活一轮，
+   * 不需要谁记得手动关回去，也不会把上一轮的放行带到下一轮。
+   */
+  const endTurnScope = (agentId: string): void => {
+    const state = states.get(agentId)
+    if (!state || config.turnScoped === false) return
+    state.turns += 1
+    if (state.turnExtra.size === 0 && state.turnDenied.size === 0) return
+    state.turnExtra.clear()
+    state.turnDenied.clear()
+    applyTo(agentId)
   }
 
   // ── 新建 agent 时立刻收窄，别等第一轮把全量 schema 发出去 ──
@@ -476,15 +572,34 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     }
   })
 
-  // ── 模型侧的开关工具 ──
-  ctx.tools.register({
-    name: 'tool_toggle',
+  // ── 模型侧的工具权限工具（两个名字指向同一实现：tool_permission 为主，tool_toggle 兼容旧调用） ──
+  const permissionTool = {
+    name: 'tool_permission',
     description:
-      'View or change which tools are exposed in THIS session. Hidden tools are removed from the request schema to save context tokens. `action:"list"` shows current visibility and available groups; `action:"on"`/`"off"` takes `names` (exact tool names) or `group` (a bundle such as rea, browser, teams, mcp, subagent, web, media, memory, office).',
+      'Manage which tools are exposed in THIS DSH session, per turn. Tools outside the allow set are removed from the request schema, so hiding them cuts context tokens. `action:"list"` shows visible/hidden tools, the default policy and available groups. `action:"on"`/`"off"` with `names` (exact names or `prefix_`/`prefix*` patterns) or `group` opens/closes tools; `scope:"turn"` (default) applies to the CURRENT turn only and is reclaimed at turn end, `scope:"session"` persists until `reset`. `action:"policy"` sets the standing per-turn defaults with `allow`/`deny` (patterns, deny wins); `action:"reset"` clears all session overrides and turn overrides.',
     parameters: {
-      action: { type: 'string', required: true, enum: ['list', 'on', 'off', 'reset'] },
-      names: { type: 'array', items: { type: 'string' }, description: 'Exact tool names to enable or disable.' },
+      action: { type: 'string', required: true, enum: ['list', 'on', 'off', 'policy', 'reset'] },
+      names: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Exact tool names or patterns (`dsh_browser_`, `agent_teams*`) to open or close.',
+      },
       group: { type: 'string', description: 'Bundle name from config.groups.' },
+      scope: {
+        type: 'string',
+        enum: ['turn', 'session'],
+        description: 'turn = only the current round (default), session = until reset.',
+      },
+      allow: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'With action:"policy": standing per-turn allow patterns.',
+      },
+      deny: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'With action:"policy": standing per-turn deny patterns (wins over allow).',
+      },
     },
     output: {
       schema: {
@@ -537,6 +652,28 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
               },
             },
           },
+          turn: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['number', 'opened', 'closed', 'scoped'],
+            properties: {
+              number: { type: 'number' },
+              opened: { type: 'array', items: { type: 'string' } },
+              closed: { type: 'array', items: { type: 'string' } },
+              scoped: { type: 'boolean' },
+            },
+          },
+          policy: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['allow', 'deny', 'sessionOpened', 'sessionClosed'],
+            properties: {
+              allow: { type: 'array', items: { type: 'string' } },
+              deny: { type: 'array', items: { type: 'string' } },
+              sessionOpened: { type: 'array', items: { type: 'string' } },
+              sessionClosed: { type: 'array', items: { type: 'string' } },
+            },
+          },
           note: { type: 'string' },
         },
       },
@@ -555,6 +692,8 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
             queued: Array<{ id: string; from: string; text: string }>
             bypassed: Array<{ id: string; text: string; at: number }>
           }
+          turn?: { number: number; opened: string[]; closed: string[]; scoped: boolean }
+          policy?: { allow: string[]; deny: string[]; sessionOpened: string[]; sessionClosed: string[] }
           note?: string
         },
       ) => [
@@ -563,6 +702,12 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
           text: [
             `visible (${value.visible.length}): ${value.visible.join(', ') || '(none)'}`,
             `hidden (${value.hidden.length}): ${value.hidden.join(', ') || '(none)'}`,
+            value.policy === undefined
+              ? ''
+              : `默认策略: 允许[${value.policy.allow.join(', ') || '(无)'}] 禁止[${value.policy.deny.join(', ') || '(无)'}] · 会话追加[${value.policy.sessionOpened.join(', ') || '(无)'}] 会话禁止[${value.policy.sessionClosed.join(', ') || '(无)'}]`,
+            value.turn === undefined
+              ? ''
+              : `第 ${value.turn.number} 轮已结束 · 本轮临时打开[${value.turn.opened.join(', ') || '(无)'}] 本轮临时禁止[${value.turn.closed.join(', ') || '(无)'}] · 每轮回收=${value.turn.scoped ? 'on' : 'off'}`,
             `groups: ${value.groups.join(', ')}`,
             value.gate === undefined
               ? ''
@@ -581,46 +726,97 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
         },
       ],
     },
-    async execute(args: { action: string; names?: string[]; group?: string }, exec: ToolExec) {
+    async execute(
+      args: {
+        action: string
+        names?: string[]
+        group?: string
+        scope?: string
+        allow?: string[]
+        deny?: string[]
+      },
+      exec: ToolExec,
+    ) {
       const agentId = exec.agent?.id
-      if (!agentId) throw new Error('tool_toggle requires an agent-scoped context')
+      if (!agentId) throw new Error('tool_permission requires an agent-scoped context')
       const state = stateOf(agentId)
+      /** turn（默认）= 只活本轮；session = 活到 reset */
+      const scope: 'turn' | 'session' = args.scope === 'session' ? 'session' : 'turn'
 
       if (args.action === 'on' || args.action === 'off') {
         const targets: string[] = []
         if (args.names?.length) targets.push(...args.names)
         if (args.group) targets.push(`group:${args.group}`)
         if (targets.length === 0) throw new Error('provide `names` and/or `group`')
-        for (const t of targets) {
-          if (args.action === 'on') state.extra.add(t)
-          else state.extra.delete(t)
-        }
+        const bucket =
+          args.action === 'on'
+            ? scope === 'session'
+              ? state.extra
+              : state.turnExtra
+            : scope === 'session'
+              ? state.denied
+              : state.turnDenied
+        for (const t of targets) bucket.add(t)
+        applyTo(agentId)
+      } else if (args.action === 'policy') {
+        const allow = args.allow ?? []
+        const deny = args.deny ?? []
+        if (allow.length === 0 && deny.length === 0) throw new Error('policy needs `allow` and/or `deny`')
+        for (const p of allow) state.policyAllow.add(p)
+        for (const p of deny) state.policyDeny.add(p)
         applyTo(agentId)
       } else if (args.action === 'reset') {
         state.extra.clear()
+        state.denied.clear()
+        state.policyAllow.clear()
+        state.policyDeny.clear()
+        state.turnExtra.clear()
+        state.turnDenied.clear()
         applyTo(agentId)
       }
 
       const agent = ctx.agents?.get?.(agentId)
-      const known = agent ? [...ctx.tools.view(agent).knownNames].sort() : []
-      const visible = agent ? [...ctx.tools.view(agent).visible.keys()].filter((n) => n !== 'run_code').sort() : []
+      const view = agent ? ctx.tools.view(agent) : undefined
+      const known = view ? [...view.knownNames].sort() : []
+      const visible = view ? [...view.visible.keys()].filter((n) => n !== 'run_code').sort() : []
       const hidden = known.filter((n) => !visible.includes(n) && n !== 'run_code')
       const gate = config.gate.showInUi ? statusOf(agentId) : undefined
       return {
         visible,
         hidden,
         groups: Object.keys(config.groups),
+        turn: {
+          number: state.turns,
+          opened: [...state.turnExtra].sort(),
+          closed: [...state.turnDenied].sort(),
+          scoped: config.turnScoped !== false,
+        },
+        policy: {
+          allow: [...(config.defaultAllow ?? []), ...state.policyAllow].sort(),
+          deny: [...(config.defaultDeny ?? []), ...state.policyDeny].sort(),
+          sessionOpened: [...state.extra].sort(),
+          sessionClosed: [...state.denied].sort(),
+        },
         ...(gate === undefined ? {} : { gate }),
-        note: `core=${config.coreTools.length} extra=${state.extra.size}${
+        note: `core=${config.coreTools.length} · 本轮 开${state.turnExtra.size}/关${state.turnDenied.size} · 会话 开${state.extra.size}/关${state.denied.size} · policy 允${state.policyAllow.size}/禁${state.policyDeny.size}${
           gate === undefined
             ? ''
             : ` · gate=${gate.enabled ? 'on' : 'off'} 处理中=${gate.current ? 1 : 0} 排队=${gate.length}/${gate.limit}`
         }`,
       }
     },
+  }
+
+  // tool_permission 是主名（每轮默认工具权限）；tool_toggle 保留给旧文档与旧的调用方
+  ctx.tools.register(permissionTool as never)
+  ctx.tools.register({
+    ...permissionTool,
+    name: 'tool_toggle',
+    description:
+      'Alias of tool_permission. View or change which tools are exposed in THIS session: `action:"list"`; `action:"on"`/`"off"` with names/group — `scope:"turn"` (default) lasts only the current turn, `scope:"session"` until reset; `action:"policy"` for standing defaults; `action:"reset"` clears everything.',
   } as never)
 
   ctx.logger?.info?.(
-    `[dsh-tool-toggle] active — core=${config.coreTools.length} groups=${Object.keys(config.groups).length}`,
+    `[dsh-tool-toggle] active — core=${config.coreTools.length} groups=${Object.keys(config.groups).length} per-turn=${config.turnScoped ? 'on' : 'off'}`,
   )
 }

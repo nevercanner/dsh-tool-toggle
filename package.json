@@ -1,24 +1,47 @@
 {
   "name": "@dsh-external/dsh-tool-toggle",
-  "version": "0.1.1",
-  "description": "会话内工具开关：默认只放行核心工具，其余工具按会话按需打开，直接砍掉每轮请求的 schema token",
-  "private": true,
+  "version": "0.2.0",
+  "description": "DSH 会话内工具权限开关：每轮可指定默认允许/禁止哪些工具，临时打开的工具轮末自动回收，隐藏即从 schema 移除省 token",
   "type": "module",
   "main": "./lib/index.js",
-  "files": [
-    "lib"
-  ],
+  "exports": {
+    ".": "./lib/index.js",
+    "./package.json": "./package.json"
+  },
   "license": "BSD-3-Clause",
+  "author": "YG",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nevercanner/dsh-tool-toggle.git"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "tools",
+    "permission",
+    "schema",
+    "token",
+    "context",
+    "agent"
+  ],
+  "files": [
+    "lib",
+    "src",
+    "scripts",
+    "tests",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.18.0"
+  },
   "peerDependencies": {
     "@deepseek-ai/dsh-tools": ">=0.0.1-rc <2",
     "@deepseek-ai/schemastery": "^3.18.2",
     "cordis": ">=4.0.0-rc <5"
   },
   "scripts": {
-    "build": "bash scripts/build.sh"
-  },
-  "exports": {
-    ".": "./lib/index.js",
-    "./package.json": "./package.json"
+    "build": "bash scripts/build.sh",
+    "test": "node tests/gate.test.mjs"
   }
 }
