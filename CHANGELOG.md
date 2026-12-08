@@ -4,6 +4,17 @@
 
 ## [Unreleased]
 
+### 新增：真实会话基线重建（`npm run tools:baseline`）
+
+- 从落盘会话的 `request/header` 事件重建「当时真正发出的工具定义」基线，输出与
+  `diagnostics/tool-usage.jsonl` 同构；`callCounts` / `calledThisTurn` 从 `tool/call` 补。
+- 口径两列：`toolDefinitionTokens`（全量，模型真实支付）与 `deadSchemaDenominator`
+  （剔除 `SELF_TOOLS`，死 schema 占比只用它）。`turnSource` 列让每行 `turn` 来源可审计。
+- `turn` 只用日志自带的原始编号：fork 会话照原样不重编号；header 早于首个 `turn/start`
+  时取首轮编号并留痕。`callsSample` 区分 `resultSeq`（首次到达）与 `rewriteSeq`（折叠重写）。
+- 无宿主依赖（`src/constants.ts` 零 import），可在裸 Node ≥22.18 里跑。
+
+
 ### 修复：会话中途接入的工具永久不可见（known → allow 同步）
 
 - 病灶：`compile()` 用实时 `knownOf()` 算 allow，但 `restrict({ allow })` 是施加时刻的快照。

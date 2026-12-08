@@ -117,6 +117,36 @@ node scripts/tool-report.mjs --path diagnostics/fixture-tool-usage.jsonl
 输出把**死 schema 占比与 5% 阈值并排**（硬指标），工具定义 token 只作参考列；
 `--strict` 时超阈值退出码为 1，`--json` 出机器可读结果。
 
+### 真实会话基线（`npm run tools:baseline`）
+
+诊断埋点只在开启的会话里留 JSONL；真实会话没开也不要紧 —— 宿主落盘的 `request/header`
+事件里存着**当时真正发给模型的完整工具定义数组**，可以直接重建基线，不用重跑会话：
+
+```bash
+npm run tools:baseline -- --session <会话目录|jsonl> [--out diagnostics/real-session-baseline.jsonl] [--stdout]
+npm run tools:baseline                                  # 不传 --session 时取最近一个落盘会话
+```
+
+每行与 `diagnostics/tool-usage.jsonl` 同构，另有四列口径说明：
+
+| 列 | 含义 |
+| --- | --- |
+| `toolDefinitionTokens` | `header.tools` **全量** chars/4 —— 模型当时真实支付的定义 token（参考基线） |
+| `deadSchemaDenominator` | 剔除 `SELF_TOOLS`（`tool_permission`/`tool_toggle`）后的 chars/4 —— **死 schema 占比只用这个分母**，与 `diagnostics` 同口径 |
+| `selfToolsExcluded` | 实际命中的内部工具数；`0` 表示该会话里插件未启用（两列相同不是漏算） |
+| `turnSource` | `turn/start` / `header-fallback` / `renumbered` —— 每行 `turn` 的来源，可审计 |
+
+`turn` 编号规则：`turn/start` 与 `tool/call` 自带同一套编号，`request/header` 没有 turn，
+按 `seq` 归到前一条 `turn/start`；fork 会话的 turn 从父会话值起（例如 37），
+**照原样使用、不重编号**，报告头打 `fork-detected firstTurn=…` 留痕，否则窗口运算会错位。
+header 早于首个 `turn/start` 时取首轮编号并打 `header-before-first-turn: seq=…`，不静默取 0。
+
+`callsSample`（前 3 行给全量，供 `expiry` 单测直接复用）里 `resultSeq` 记**首次**结果到达的
+`seq`，`rewriteSeq` 记同一 `callId` 被上下文折叠重写后的 `seq`；尾部汇总给三行配对健康度：
+`resultDuplicates`（折叠重写对数）、`orphanResults`（result 的 call 不在本会话，fork 跨会话）、
+`callsWithoutResult`（发出未回）。本机 51 轮会话实测：13 条 header、`118,474` token、
+死 schema `17/32 = 54.27%`、`resultDuplicates=6 orphanResults=0 callsWithoutResult=0`。
+
 ## 每轮强制清理（`cleanup`）
 
 不让模型自己决定关（MemTool 的结论：自主关闭 0–60%，强制判断 90–94%）。每轮用户输入进来、
