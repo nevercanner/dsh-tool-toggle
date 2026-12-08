@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+### 修复：游标初值 `0` → `-1`，`seq=0` 事件不再被静默跳过
+
+- 病灶：`logCursor` 与 `expiryCursor` 初值都是 `0`，判定是 `seq > cursor`（history）与 `seq <= cursor` 跳过（expiry）。宿主 `seq` 从 1 起，所以生产上等价于「还没消费过」；但这是一个**依赖宿主编号起点**的隐式约定 —— 若宿主某天改成从 0 起，第一条 `tool/call` 既不进 `usage`（清理看不到它被调用过）、也不进 expiry 队列（超窗后不会被临时禁止），且指标上完全看不出来。
+- 改法：两个初值都改成 `-1`（语义是「已消费到的最大 seq」，起点 -1 才与 `seq > cursor` 自洽）；`seq <= cursor` 跳过判定、变短检测 `logCursor > 0` 都不动。
+- 测试：`tests/history.test.mjs` T10a–d（seq=0 计入 usage、有结果不进 pending、游标推进到 1、重扫不重复计数）、`tests/cleanup.test.mjs` X1（装配级：seq=0 的未回 call 在 turn 3 进入 `expiring`）。26 → 30、47 → 48 项，全量 185 条。
+
 ### 变更：`list` 报 `expiring`、`released` 补进 schema、轮次解析收敛到 `resolveTurn`
 
 - 病灶一：`released` 一直在 `list` 返回值里（面板与 B5 都在读），却从未写进 `output.schema.properties`，而顶层是 `additionalProperties: false` —— 测试里的假 host 不跑宿主的输出校验，于是「声明与实现漂移」全绿通过，只有真宿主（或校验器收紧时）才炸，与 `gate.current` 的 `type: ['string','null']` 是同一个失败模式：测试绿、上线报。

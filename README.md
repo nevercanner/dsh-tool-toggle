@@ -207,6 +207,12 @@ deny 集合 —— 结果回了就不在队列里自然不再禁止，结果迟�
 清理与 expiry 共用它。两处各写一遍时，改一处忘另一处就会出现「清理按 turn 6 算、expiry 按
 turn 5 算」这类只差一轮的错位 —— 两边都不报错，只是判定年龄差 1。
 
+游标起点：`logCursor` 与 `expiryCursor` 初值都是 `-1`（v0.4.1 起），判定是 `seq > cursor`。
+宿主 `seq` 从 1 起，所以 `-1` 与 `0` 在真机上等价；但若宿主某天改成从 0 起，`0` 初值会静默
+丢掉第一条 `tool/call`（既不进 `usage`、也不进 expiry 队列），`-1` 则不会。
+`tests/history.test.mjs` 的 T10 与 `tests/cleanup.test.mjs` 的 X1 分别钉住这两条通路 ——
+它们是两个独立的初值，改一处忘另一处就只剩半条通路。
+
 `'turn'` / `'ttl'` 是**配置位**：配了会 warn「未实现」并回退 `'call'`，不静默改变行为。
 
 `chain` 在默认参数下与分数判定**冗余**，这是算出来的，不是缺陷：`recency = 1 − age / (lookbackTurns + 1)`、
@@ -257,8 +263,8 @@ cleanup:
 ```bash
 DSH_CHECKOUT=<checkout> bash scripts/build.sh   # tsc 编译 src → lib
 node tests/gate.test.mjs                        # 44 项断言（开关/门禁）
-node tests/cleanup.test.mjs                     # 47 项断言（清理纯函数 + 保护规则 + fail-open + fixture 硬指标 + schema 形状 + expiry 接线 + 轮次同源）
-node tests/history.test.mjs                     # 26 项断言（未回调用驻留期：到达/重写/过期/幂等/接线 + chain 等效性）
+node tests/cleanup.test.mjs                     # 48 项断言（清理纯函数 + 保护规则 + fail-open + fixture 硬指标 + schema 形状 + expiry 接线 + 轮次同源）
+node tests/history.test.mjs                     # 30 项断言（未回调用驻留期：到达/重写/过期/幂等/接线 + chain 等效性）
 node tests/expiry.test.mjs                       # 14 项断言（调用级临时令牌：同轮不启停/K 轮稳定/callId 生命周期/孤儿忽略）
 node scripts/cleanup-projection.mjs             # 真实会话复跑对比（读阶段一的 JSONL）
 npm run check                                   # tsc --noEmit（无 checkout 时自动找 npx 缓存里的 tsc）

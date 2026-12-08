@@ -545,6 +545,21 @@ function makeHost(options = {}) {
     `expiring=${JSON.stringify(listed2.expiring)} allows=${allows2.join(',')}`)
 }
 
+// ── X1. 装配级：seq=0 的未回 call 也能进 expiry 队列（游标初值 -1）──
+//
+// 与 history.test.mjs 的 T10 同一件事的两面：T10 证 `usage` 不丢 seq=0，这里证
+// `expiryCursor` 不丢 —— 两者原来是两个独立的 0 初值，改一处忘另一处就会只剩半条通路。
+{
+  const log = [{ type: 'tool/call', seq: 0, data: { turn: 1, step: 1, callId: 'x0', name: 'edit', arguments: '{}' } }]
+  const host = makeHost({ log, cleanup: { enabled: true, lookbackTurns: 5, dropThreshold: 0, protect: [] } })
+  const agent = host.ensureAgent('x1')
+  await host.emit('agent/created', { agent })
+  await host.emit('agent/pre-step', { agent, turn: 3, step: 1 })
+  const listed = await host.ctx.__tool.execute({ action: 'list' }, { agent })
+  check('X1 seq=0 的未回 call 在 turn 3 进入 expiring（游标初值 -1）',
+    (listed.expiring ?? []).includes('edit'), `expiring=${JSON.stringify(listed.expiring)}`)
+}
+
 // ── 汇总 ────────────────────────────────────────────────────────────
 const failed = results.filter((r) => !r.ok)
 for (const r of results) console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? ` — ${r.extra}` : ''}`)

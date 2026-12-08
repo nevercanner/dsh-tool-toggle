@@ -13,8 +13,9 @@ import { planCleanup } from '../lib/cleanup.js'
 const results = []
 const check = (name, ok, extra = '') => results.push({ name, ok, extra })
 
-// seq 从 1 起：`usage` 的累加条件是 `seq > cursor`（cursor 初值 0），
-// 真实会话里第一个 tool/call 也不会是 seq 0（前面有 session/created 等框架事件）。
+// seq 从 1 起：`usage` 的累加条件是 `seq > cursor`，游标初值 -1（v0.4.1 起；之前是 0，
+// 会静默跳过 seq=0 的事件）。真实会话里第一个 tool/call 也不会是 seq 0（前面有
+// session/created 等框架事件），所以这条差异在生产上不显形，T10 专门把它钉住。
 const call = (seq, callId, name, turn) => ({
   type: 'tool/call',
   seq,
@@ -299,6 +300,22 @@ const showSet = (list) => [...new Set(list)].sort().join(',')
   check('T9c 只差 reason 标签：todo_write 从 chain 变成 core-grace',
     withChain.reasons.todo_write === 'chain' && noChain.reasons.todo_write === 'core-grace',
     `reason(默认)=${withChain.reasons.todo_write} reason(chainTurns=0)=${noChain.reasons.todo_write}`)
+}
+
+// ── T10. 游标起点：seq=0 的事件必须被消费（初值 -1，不是 0）──────────
+//
+// 病灶：游标初值 0 + 判定 `seq > cursor`，意味着宿主若从 0 开始编号，第一条
+// `tool/call` 永远不进 usage、也永远不进 expiry 队列 —— 静默丢一次调用，指标上看不出来。
+// 宿主当前从 1 起，生产没踩到；这里把「从 0 起也兼容」写成断言。
+{
+  const events = [call(0, 'z0', 'read', 1), result(1, 'z0')]
+  const usage = new Map()
+  const first = collectHistory(events, { turn: 2, pendingExpiryTurns: 2, cursor: -1, usage })
+  check('T10a seq=0 的 call 被计入 usage（游标初值 -1）', usage.get('read')?.count === 1, `count=${usage.get('read')?.count}`)
+  check('T10b seq=0 的 call 有结果 → 不进 pending', first.pending.length === 0, `pending=${first.pending.join(',')}`)
+  check('T10c 游标推进到最大 seq', first.cursor === 1, `cursor=${first.cursor}`)
+  const again = collectHistory(events, { turn: 3, pendingExpiryTurns: 2, cursor: first.cursor, usage })
+  check('T10d 用返回游标重扫不重复计数', usage.get('read')?.count === 1, `count=${usage.get('read')?.count}`)
 }
 
 // ── 汇总 ──────────────────────────────────────────────────────────
