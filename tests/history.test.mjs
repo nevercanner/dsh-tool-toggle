@@ -186,21 +186,40 @@ const user = (seq, text) => ({
     JSON.stringify(dropped.decisions))
 }
 
+// F2 的轮次表（与 tests/cleanup.test.mjs 的 fixture 同源）：callTurn 1..5，turn 6 清理。
+// 每个 call 都配一份 result —— F2 的 fixture 也是全部回完才清理，pending 为空，
+// 这样“留下”只能来自 chain / 分数，不会靠 inflight 绕过验证。
+const FX = await import('./fixtures.mjs')
+const F2_TOOLS = FX.TOOLS ?? FX.FIXTURE_TOOLS ?? []
+const F2_CORE = ['read', 'edit', 'todo_write', 'skill']
+const F2_TURNS = { read: 1, ops_grep: 2, ops_bash: 3, edit: 4, web_search: 5, present: 5, todo_write: 5, skill: 5 }
+
+function f2Events(startSeq = 100) {
+  const events = []
+  let seq = startSeq
+  for (const [name, turn] of Object.entries(F2_TURNS)) events.push(call(seq++, 'f' + name, name, turn))
+  for (const name of Object.keys(F2_TURNS)) events.push(result(seq++, 'f' + name))
+  return events
+}
+
+// 集合相等的判据：按 name 的集合比 —— 顺序无关、天然去重、不靠分隔符拼串。
+// 不用 join 拼串那种写法：它把「工具名里不含分隔符」这个隐性前提写进了契约，
+// 而且必须先排序才能比，排序稍不留神就就地改了被测数组。
+function sameSet(a, b) {
+  const left = new Set(a)
+  const right = new Set(b)
+  if (left.size !== right.size) return false
+  for (const item of left) if (!right.has(item)) return false
+  return true
+}
+
+const showSet = (list) => [...new Set(list)].sort().join(',')
+
 // ── T8. chain 收窄到「上一轮」：用 F2 的轮次实跑，与推算表并排核对 ──────
-// F2 的 fixture（tests/cleanup.test.mjs）按 CALLED_NAMES 铺 callTurn 1..5、turn 6 清理。
-// 这里喂同一组轮次给 collectHistory + planCleanup，把 score / 阈值 / chain 三项打出来，
+// 喂同一组轮次给 collectHistory + planCleanup，把 score / 阈值 / chain 三项打出来，
 // 保证 F2b 变绿是 chain 收窄生效，而不是别的参数在兜。
 {
-  const fx = await import('./fixtures.mjs')
-  const TOOLS_T8 = fx.TOOLS ?? fx.FIXTURE_TOOLS ?? []
-  const CORE_T8 = ['read', 'edit', 'todo_write', 'skill']
-  const TURN_OF = { read: 1, ops_grep: 2, ops_bash: 3, edit: 4, web_search: 5, present: 5, todo_write: 5, skill: 5 }
-  const events = []
-  let seq = 100
-  for (const [name, turn] of Object.entries(TURN_OF)) events.push(call(seq++, 'f' + name, name, turn))
-  // 每个 call 都配一份 result：F2 的 fixture 也是全部回完才清理，pending 为空，
-  // 这样“留下”只能来自 chain / 分数，不会靠 inflight 绕过验证。
-  for (const name of Object.keys(TURN_OF)) events.push(result(seq++, 'f' + name))
+  const events = f2Events()
   const usage = new Map()
   const history = collectHistory(events, { turn: 6, pendingExpiryTurns: 2, cursor: 0, usage })
   const plan = planCleanup({
@@ -208,9 +227,9 @@ const user = (seq, text) => ({
     query: '',
     lookbackTurns: 5,
     dropThreshold: 0.3,
-    candidates: TOOLS_T8.map(([name, description]) => ({ name, description })),
+    candidates: F2_TOOLS.map(([name, description]) => ({ name, description })),
     usage: Object.fromEntries(usage),
-    core: CORE_T8,
+    core: F2_CORE,
     protectCore: false,
     coreGrace: 0.5,
     pinned: [],
@@ -232,6 +251,54 @@ const user = (seq, text) => ({
   check('T8c 上一轮的 core（callTurn=5）仍在链里，按 chain 保留（分数 0.4167 不参与裁定）',
     history.chain.includes('todo_write') && todoDecision?.action === 'keep' && todoDecision?.reason === 'chain',
     `chain=[${history.chain.join(',')}] todo_write=${JSON.stringify(todoDecision)}`)
+}
+
+// ── T9. chain 在默认参数下与分数冗余：allow 集合相同，只差 reason 标签 ──
+// recency = 1 − age/(lookbackTurns + 1)、score = 0.5 × recency：默认 lookbackTurns 5 下
+// age 0/1 的分数是 0.5 / 0.4167，本来就过阈值（非 core 0.3、core 0.15），而 chain 只覆盖
+// age 0/1 —— 所以 chainTurns 0 与默认 1 放行同一批工具。这条把「默认下冗余」钉成契约：
+// 将来谁调阈值或窗口，这条会红，提醒 chain 开始真正起作用了。
+{
+  const runPlan = (chainTurns) => {
+    const usage = new Map()
+    const history = collectHistory(f2Events(), {
+      turn: 6,
+      pendingExpiryTurns: 2,
+      cursor: 0,
+      usage,
+      chainTurns,
+    })
+    const plan = planCleanup({
+      turn: 6,
+      query: '',
+      lookbackTurns: 5,
+      dropThreshold: 0.3,
+      candidates: F2_TOOLS.map(([name, description]) => ({ name, description })),
+      usage: Object.fromEntries(usage),
+      core: F2_CORE,
+      protectCore: false,
+      coreGrace: 0.5,
+      pinned: [],
+      explicit: [],
+      pending: history.pending,
+      chain: history.chain,
+    })
+    const keep = plan.decisions.filter((entry) => entry.action === 'keep').map((entry) => entry.name)
+    const drop = plan.decisions.filter((entry) => entry.action === 'drop').map((entry) => entry.name)
+    const reasons = Object.fromEntries(plan.decisions.map((entry) => [entry.name, entry.reason]))
+    return { chain: history.chain, keep, drop, reasons }
+  }
+  const withChain = runPlan(undefined)
+  const noChain = runPlan(0)
+  check('T9 chainTurns 0 与默认 1：keep 集合相同（默认参数下 chain 与分数冗余）',
+    sameSet(withChain.keep, noChain.keep),
+    `keep(默认)=[${showSet(withChain.keep)}] keep(chainTurns=0)=[${showSet(noChain.keep)}]`)
+  check('T9b 同一条件下 drop 集合相同：冗余的是判定路径，不是结论',
+    sameSet(withChain.drop, noChain.drop),
+    `drop(默认)=[${showSet(withChain.drop)}] drop(chainTurns=0)=[${showSet(noChain.drop)}]`)
+  check('T9c 只差 reason 标签：todo_write 从 chain 变成 core-grace',
+    withChain.reasons.todo_write === 'chain' && noChain.reasons.todo_write === 'core-grace',
+    `reason(默认)=${withChain.reasons.todo_write} reason(chainTurns=0)=${noChain.reasons.todo_write}`)
 }
 
 // ── 汇总 ──────────────────────────────────────────────────────────

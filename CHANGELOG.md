@@ -10,6 +10,7 @@
 - 改法：`collectHistory` 的入链条件改成 `turn - callTurn <= chainTurns`（`chainTurns` 默认 1）。清理跑在每轮第一个 `agent/pre-step`，此刻本轮 `tool/call` 尚未发生，「同一轮内不拆断」物理上做不到；`<= 2` 与 `<= 1` 在默认 `lookbackTurns: 5` / `dropThreshold: 0.3` 下无差别（非 core 工具 `0.5 × (1 - age/6) >= 0.3` 即 `age <= 2.4`，age 0/1/2 本来就靠分数留），纯冗余，故取 1。`turn <= 0`（轮次未知）时退回全历史，宁可少删也不误删。
 - 测试：`tests/history.test.mjs` 的 T7b 改喂生产链路（`chain: inflight.chain` / `chain: expired.chain`），旧实现下是红灯、`reason` 从 `inflight` 变 `chain`；新增 T8/T8b/T8c，用 F2 fixture 的轮次实跑核对「`read` 已出链 + 分数 0.0833（阈值 0.15）」与「`todo_write` 仍在链里、按 chain 保留（分数 0.4167 不参与裁定，`coreGrace` 只是出链后的兜底）」。
 - F2 拆分：F2a「上一轮用过的 core 不被误杀」、F2b「5 轮前用过、已出链的 core 被清」—— 不再用一条 4/4 断言编码「用过一次永久免死」。
+- 冗余写成契约：`chain` 在默认参数下与分数判定等价（窗口只覆盖 age 0/1，而这两档分数本来就过阈值），新增 T9/T9b/T9c —— `chainTurns: 0` 与默认 1 的 keep/drop 集合相同、仅 `reason` 从 `chain` 变成分数或 `core-grace`；集合比较用 `Set.size` + 逐元素 `has`，不排序拼串，避免把「工具名不含分隔符」写成隐性前提。README 同步写明 `chain` 真正生效的区间（`dropThreshold > 0.4167` 或 `lookbackTurns < 2`），并如实标注 `pendingExpiryTurns` 在真实会话里触发 0 次、只能证明不误伤。
 
 ### 新增：未回调用驻留期（`cleanup.pendingExpiryTurns`）
 

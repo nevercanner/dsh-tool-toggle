@@ -176,6 +176,17 @@ header 早于首个 `turn/start` 时取首轮编号并打 `header-before-first-t
 驻留期 = 发出轮 + 下一轮仍按在飞处理，超过就退出保护、交回打分判定（`usage` 的时间衰减照旧兜底），
 并打一条 `dsh-tool-toggle: inflight expired turn=… count=… names=…` 让这次撤销可见。
 `pendingExpiryTurns: 0` 回到旧行为（永不回收）。
+真实会话上这条的触发次数是 0（`calls without result: 0`），所以它在真实数据里只能证明「不误伤」，
+证明不了「有收益」；它防的是中断/截断这类真会话里没出现的情况，行为由 `tests/history.test.mjs` 的合成事件覆盖。
+
+`chain` 在默认参数下与分数判定**冗余**，这是算出来的，不是缺陷：`recency = 1 − age / (lookbackTurns + 1)`、
+`score = 0.5 × recency`，默认 `lookbackTurns: 5` 时链窗口内 age 0/1 的分数是 0.5 / 0.4167，
+本来就高于阈值（非 core 0.3、core 0.15），而 `chain` 只覆盖 age 0/1 —— 于是 `chainTurns: 0` 与默认 1
+放行同一批工具，区别只在判定路径（`reason` 从 `chain` 变成分数或 `core-grace`）。这条等价性有断言钉着
+（`tests/history.test.mjs` 的 T9/T9b/T9c）。
+`chain` 真正起作用的区间是阈值抬高或窗口缩短：非 core 工具在 `dropThreshold > 0.4167` 时（age 1 的分数掉到线下），
+或 `lookbackTurns < 2` 时（分母 2，age 1 的分数只剩 0.25）——比如 `lookbackTurns: 1` 配默认阈值就属于这一档，
+上一轮调用过的工具靠 `chain` 兜住，否则会被误杀。按这两个条件调参时才需要关心 `chain`。
 
 纯函数、确定性：`src/cleanup.ts` 的 `planCleanup()` 不读 wall clock、不用随机数，同样输入必然同样输出。
 清理失败 **fail-open**：`ctx.logger.warn('dsh-tool-toggle: cleanup failed, keeping tool set unchanged: …')`，
@@ -217,7 +228,7 @@ cleanup:
 DSH_CHECKOUT=<checkout> bash scripts/build.sh   # tsc 编译 src → lib
 node tests/gate.test.mjs                        # 44 项断言（开关/门禁）
 node tests/cleanup.test.mjs                     # 37 项断言（清理纯函数 + 保护规则 + fail-open + fixture 硬指标）
-node tests/history.test.mjs                     # 23 项断言（未回调用驻留期：到达/重写/过期/幂等/接线）
+node tests/history.test.mjs                     # 26 项断言（未回调用驻留期：到达/重写/过期/幂等/接线 + chain 等效性）
 node scripts/cleanup-projection.mjs             # 真实会话复跑对比（读阶段一的 JSONL）
 npm run check                                   # tsc --noEmit（无 checkout 时自动找 npx 缓存里的 tsc）
 npm run verify                                  # check + test
