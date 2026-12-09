@@ -199,6 +199,11 @@ export const Config = z.object({
           mode: z.string().default('call'),
           /** 连续 K 轮在用保持稳定：lastUsedTurn 落在最近这么多轮内的工具不被临时禁止 */
           stableTurns: z.number().default(2),
+          /**
+           * 结果未回的驻留窗口外宽限（轮）：超龄未回调用出队回收、工具恢复可用。
+           * 与 pendingExpiryTurns（inflight 驻留）分开——后者 0 = 永不回收，不复用。
+           */
+          pendingRetentionTurns: z.number().default(2),
         })
         .default({ mode: 'call', stableTurns: 2 }),
     })
@@ -248,7 +253,7 @@ export interface PluginConfig {
     /** 未回调用驻留期（轮）；缺省 2，0 = 永不回收 */
     pendingExpiryTurns?: number
     /** 调用级临时令牌；mode 只有 'call' 已实现，'turn'/'ttl' 回退 'call' */
-    expiry?: { mode?: string; stableTurns?: number }
+    expiry?: { mode?: string; stableTurns?: number; pendingRetentionTurns?: number }
   }
   gate: { enabled: boolean; limit: number; showInUi: boolean }
 }
@@ -572,6 +577,8 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
 
   ctx.on('agent/turn-stopping', ({ agent }: { agent: { id: string } }) => {
     if (!agent) return
+    // 先打标记再收口：endTurnScope 无条件计数，idle 兜底据此去重（5s 内已收口则跳过）
+    stateOf(agent.id).lastTurnEndAt = Date.now()
     endTurnScope(agent.id)
     finishTurn(agent.id)
   })
@@ -1235,7 +1242,10 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
             const denied = evaluateExpiry(state.expiry, {
               turn,
               stableTurns: expiryConfig.stableTurns,
-              pendingRetentionTurns: cleanupConfig.pendingExpiryTurns ?? 2,
+              // 回收驻留用独立键（cleanup.expiry.pendingRetentionTurns，默认 2）：
+              // 不复用 pendingExpiryTurns——那个键在 README 里是 inflight 保护口径
+              // （0 = 永不回收），复用会让「设 0 想要永不回收」的用户得到最快回收。
+              pendingRetentionTurns: cleanupConfig.expiry?.pendingRetentionTurns ?? 2,
               usage: Object.fromEntries(state.usage),
             })
             const next = new Set(denied)

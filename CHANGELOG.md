@@ -1,3 +1,14 @@
+## [0.5.7] - 2026-12-09
+
+### 修复 v0.5.6 的三处假修/遗漏（复核发现）+ build 降级
+
+- **P1⑦ turns 双计（v0.5.6 纸面修复）**：`lastTurnEndAt` 只有声明/读取/清除，从未被赋值——idle 的 5s 去重是死代码，turns 照旧一轮 +2。修法：`agent/turn-stopping` 处理器在 `endTurnScope` **之前**打标记（`stateOf(agent.id).lastTurnEndAt = Date.now()`），idle 兜底据此跳过；pre-step/created 重置标记。lib 编译产物已含赋值（`lib/index.js:397`）。
+- **P0③ README（v0.5.6 声称同步实际没做）**：`git diff` 无 README。修法：配置表 `dropThreshold: 0.3 → 0.5`、`coreGrace` 乘积 `0.15 → 0.25`、口径 3/关键结论两段改写为「v0.5.6 起默认 0.5 收敛，旧默认 0.3 是历史口径」。
+- **retention 语义反转（v0.5.6 新引入）**：`index.ts` 把 `pendingExpiryTurns` 直接喂给 `pendingRetentionTurns`，README 里该键 `0 = 永不回收`（inflight 口径）→ 用户按文档设 0 得到最快回收。修法：独立键 `cleanup.expiry.pendingRetentionTurns`（默认 2，schema + PluginConfig 接口都已加），不复用 `pendingExpiryTurns`；README 同步说明两个键分开。
+- **build 链回归（v0.5.6 引入）**：默认 `build` 改成 `build:node && build:client`，tsdown 缺失时直接失败。修法：`build:client` 改走 `scripts/build-client.mjs`——tsdown 未安装时 warn 并跳过（exit 0），host bundle 不受影响；`@types/node` 补进 devDependencies（此前靠 checkout junction，npm install 清空 node_modules 后 check 会挂）。
+- 验证：`npm run verify` 全绿（197 PASS / 0 FAIL，九套件）；`npm run build` 在 tsdown 已装/未装两种状态下均成功；`lib/index.js` 回读确认标记赋值存在。
+- 备注（复核第⑤条）：裸 clone 先 `npm install`（npm 7+ 自动装 peerDependencies），check/test 即可跑；此前「卡 dsh-pipeline-bot」已修，「卡 peerDep」是缺 install 步骤，不是代码问题。
+
 ## [0.5.6] - 2026-12-09
 
 ### 修复：外部核查发现的 P0/P1——expiry 永久锁死、轮次双计、core 传参错位、默认阈值口径失真

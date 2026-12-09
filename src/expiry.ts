@@ -105,8 +105,8 @@ export function evaluateExpiry(
   const stableTurns = Math.max(0, Number(input?.stableTurns ?? 2))
   // 驻留窗口外的未回调用直接出队（记进 done 留痕）：不回收的话「结果永不返回」
   // 会让 pending 记录永生，工具永久满足 deny 条件被永久锁死（fail-open 的反例）。
-  // 纯函数默认 0（deny 到结果回来为止，旧语义）；调用方（index.ts）通过
-  // pendingRetentionTurns 传 cleanup.pendingExpiryTurns 配置「驻留期外自动回收」。
+  // 驻留期（轮）：稳定窗口（stableTurns）之外再给这么多轮宽限，超龄未回调用
+  // 出队回收（工具恢复可用）。默认 2；0 = 稳定窗口一到龄就回收（deny 窗口为空）。
   const retention = Math.max(0, Number(input?.pendingRetentionTurns ?? 2))
   const usage = input?.usage ?? {}
   const denied = new Set<string>()

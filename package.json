@@ -51,9 +51,10 @@
     "tools:projection": "node scripts/cleanup-projection.mjs",
     "tools:baseline": "node scripts/real-session-baseline.mjs",
     "tools:matrix": "node scripts/cleanup-matrix.mjs",
-    "build:client": "tsdown -c tsdown.config.ts"
+    "build:client": "node scripts/build-client.mjs"
   },
   "devDependencies": {
+    "@types/node": "^26.6.11",
     "tsdown": "^0.21"
   }
 }

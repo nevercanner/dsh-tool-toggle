@@ -56,11 +56,13 @@ diagnostics:                                    # 诊断埋点（阶段一，默
 cleanup:                                        # 每轮强制清理（阶段二）
   enabled: true                                 # 关掉就退回「模型自主开关」
   lookbackTurns: 5                              # 打分的时间衰减窗口（轮）
-  dropThreshold: 0.3                            # 低于该分即卸载（0~1）
+  dropThreshold: 0.5                            # 低于该分即卸载（0~1）；默认 0.5 才收敛到 ≤5%
   protect: []                                   # 永不清理的工具/分组（等价 pin）
   protectCore: false                            # 默认 false：没在用的 core 也会被清
   coreGrace: 0.5                                # core 的宽松阈值乘子（0.5 = 只需一半分数就留）
-  pendingExpiryTurns: 2                         # 未回调用的驻留期（轮）；超期撤销 inflight 保护，0 = 永不回收
+  pendingExpiryTurns: 2                         # 未回调用在 chain 里的驻留期（轮）；0 = 永不回收
+  expiry:
+    pendingRetentionTurns: 2                   # 调用级令牌：结果未回的驻留窗口外再宽限的轮数，超龄出队回收（默认 2）
   expiry:                                        # 调用级临时令牌（阶段四）
     mode: call                                   # 只有 'call' 已实现；'turn'/'ttl' 是配置位，配了回退 'call' 并 warn
     stableTurns: 2                               # 连续 K 轮在用保持稳定（lastUsedTurn 落在最近 K 轮内不临时禁止）
@@ -181,7 +183,7 @@ header 早于首个 `turn/start` 时取首轮编号并打 `header-before-first-t
 **永久** pin 住，此后每轮都卸不掉，而且指标上看不出来（它每轮都算「在用」，死 schema 占比反而变小）。
 驻留期 = 发出轮 + 下一轮仍按在飞处理，超过就退出保护、交回打分判定（`usage` 的时间衰减照旧兜底），
 并打一条 `dsh-tool-toggle: inflight expired turn=… count=… names=…` 让这次撤销可见。
-`pendingExpiryTurns: 0` 回到旧行为（永不回收）。
+`pendingExpiryTurns: 0` 回到旧行为（永不回收）。调用级令牌的回收宽限是另一个键 `expiry.pendingRetentionTurns`（默认 2），与 inflight 驻留分开。
 真实会话上这条的触发次数是 0（`calls without result: 0`），所以它在真实数据里只能证明「不误伤」，
 证明不了「有收益」；它防的是中断/截断这类真会话里没出现的情况，行为由 `tests/history.test.mjs` 的合成事件覆盖。
 
@@ -247,7 +249,7 @@ v0.3 把两个默认值一起改掉，硬指标直接在默认配置下成立：
 `dsh_browser_*` 这类非通用工作工具永不入选——避免「核心集自适应」却把 `weather` 塞进来的意外存活。若连基础工具都挑不到，
 allow 只留两个自工具并打 warn：逃生舱仍在，但新会话默认不该是零工具。
 
-`coreGrace` 的作用：core 的判定阈值是 `dropThreshold × coreGrace`（默认 0.15），所以 core 只需很弱的信号就留——
+`coreGrace` 的作用：core 的判定阈值是 `dropThreshold × coreGrace`（默认 0.25），所以 core 只需很弱的信号就留——
 本轮 query 里出现相关词、或 `lookbackTurns` 内调用过一次，就不会被摘。真正一次没用过的才清。
 想要「核心工具永远在请求里」的老行为，把 `protectCore` 设回 `true` 并自行加长 `coreTools` 即可，代价见上表第二行。
 
@@ -294,7 +296,7 @@ npm run tools:matrix -- --session <会话.zstd 或 .jsonl> [--session <第二个
    core」在真实的 `allow` 里根本不在 —— 那部分是本插件本来就要付的固定成本，算进「清理
    没清干净」是错的归因。`dead(全量)` 也一并输出，供与阶段一口径对照。
 2. **token 是 chars/4 估算**，绝对值偏低，比例不受影响。
-3. **短会话的 `dropThreshold: 0.3` 那两行到不了 ≤5%**：兜底保住的是 `todo_write`（core，
+3. **短会话在旧默认 `dropThreshold: 0.3` 下到不了 ≤5%**（v0.5.6 起默认已改 0.5）：兜底保住的是 `todo_write`（core，
    `core-grace` 0.5×0.3=0.15 阈值下用过的永不掉）+ 5 个 `relevant` 命中的工具，剩下
    9 个非 core 死 schema（`agent_teams_reassign_task`、`dsh_browser_back`、
    `dsh_browser_reference_list`、`dsh_browser_request_takeover`、`dsh_bus_send`、
@@ -313,8 +315,8 @@ npm run tools:matrix -- --session <会话.zstd 或 .jsonl> [--session <第二个
 
 完整会话由 `DSH_MATRIX_SHORT_SESSION` / `DSH_MATRIX_GIANT_SESSION` 指定；找不到时退回仓库自带最小样本（`tests/fixtures/matrix-*-sample.jsonl`，各前 3 条 header），样本模式只断言「清理有效（严格低于基线）」——≤5% 是全量会话属性，3-header 样本撑不起这个数。样本也不在才 SKIP。
 
-关键结论：**默认 `dropThreshold: 0.3` 在「工具池大且调用稀疏」的会话上到不了 ≤5%**
-（短会话 66.67%），把默认提到 **0.5** 才收敛到 0%；巨型会话的 `0.3` 已经到 0%（末轮），
+关键结论：**默认 `dropThreshold: 0.5`（v0.5.6 起）在「工具池大且调用稀疏」的会话上收敛到 0%**；
+旧默认 `0.3` 实测到不了 ≤5%（短会话 66.67%），那是 v0.5.6 之前的口径；巨型会话两种阈值末轮都到 0%，
 逐轮平均 20–29% 主要来自「本轮新接入、还没被调用」的工具。`chainTurns` 的作用随阈值升高而缩小：
 0.3 时它把平均死比从 54.66% 压到 48.63%（多保 1 轮），0.5 时 12.12% → 2.60%。
 
