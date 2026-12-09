@@ -6,8 +6,6 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 
-const local = join(process.cwd(), 'node_modules', '.bin', 'tsdown')
-const localCmd = `${local}.cmd`
 const tscShim = join(process.cwd(), 'node_modules', 'tsdown', 'package.json')
 
 if (!existsSync(tscShim)) {
@@ -15,12 +13,13 @@ if (!existsSync(tscShim)) {
   process.exit(0)
 }
 
-// Windows 上 .cmd 不能被 spawnSync 直接执行（EINVAL），必须 shell:true；
-// 其它平台直接执行 JS 入口。错误显式打印，不再静默 exit 1。
-const isWindows = process.platform === 'win32'
-const result = spawnSync(isWindows ? localCmd : local, ['-c', 'tsdown.config.ts'], {
+// Windows 上 .cmd 不能被 spawnSync 直接执行（EINVAL），而 shell:true 走 cmd.exe /c 会按空格
+// 切路径——项目放含空格目录（如 D:\桌面\我的项目）时同样失败。绕开 .cmd 与 shim，
+// 直接用 Node 跑 tsdown 的 JS 入口（dist/run.mjs），全平台一致、含空格路径也安全。
+// 错误显式打印，不再静默 exit 1。
+const tsdownEntry = join(process.cwd(), 'node_modules', 'tsdown', 'dist', 'run.mjs')
+const result = spawnSync(process.execPath, [tsdownEntry, '-c', 'tsdown.config.ts'], {
   stdio: 'inherit',
-  shell: isWindows,
 })
 if (result.error) {
   console.error(`build:client failed: ${result.error.message}`)
