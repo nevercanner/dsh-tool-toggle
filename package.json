@@ -41,7 +41,7 @@
     "cordis": ">=4.0.0-rc <5"
   },
   "scripts": {
-    "build": "bash scripts/build.sh",
+    "build": "npm run build:node && npm run build:client",
     "build:node": "node scripts/tsc.mjs -p tsconfig.json",
     "check": "node scripts/tsc.mjs -p tsconfig.json --noEmit",
     "test": "node tests/gate.test.mjs && node tests/diagnostics.test.mjs && node tests/cleanup.test.mjs && node tests/history.test.mjs && node tests/expiry.test.mjs && node tests/cleanup-matrix.test.mjs && node tests/matrix-threshold.test.mjs && node tests/known-sync.test.mjs && node tests/real-session-baseline.test.mjs",
@@ -50,6 +50,10 @@
     "tools:fixture": "node tests/fixture-diagnostics.mjs",
     "tools:projection": "node scripts/cleanup-projection.mjs",
     "tools:baseline": "node scripts/real-session-baseline.mjs",
-    "tools:matrix": "node scripts/cleanup-matrix.mjs"
+    "tools:matrix": "node scripts/cleanup-matrix.mjs",
+    "build:client": "tsdown -c tsdown.config.ts"
+  },
+  "devDependencies": {
+    "tsdown": "^0.21"
   }
 }

@@ -37,9 +37,6 @@ export { estimateTokens, TOKEN_ESTIMATOR } from './tokenize.js'
 export const name = '@dsh-external/dsh-tool-toggle'
 export const inject = ['tools', 'agents']
 
-/** 这些工具永远放行（连 restrict 都不参与，省一次计算） */
-const ALWAYS_VISIBLE = new Set(['run_code'])
-
 /**
  * 插件自己的开关工具。
  *
@@ -158,7 +155,7 @@ export const Config = z.object({
       /** 时间衰减窗口（轮）：超过这么多轮没调用过，recency 归零 */
       lookbackTurns: z.number().default(5),
       /** 低于该分数即卸载（0–1） */
-      dropThreshold: z.number().default(0.3),
+      dropThreshold: z.number().min(0).max(1).default(0.5),
       /** 显式 pin：永不自动卸载（工具名/前缀/分组，写法同 names） */
       protect: z.array(z.string()).default([]),
       /**
@@ -208,7 +205,7 @@ export const Config = z.object({
     .default({
       enabled: true,
       lookbackTurns: 5,
-      dropThreshold: 0.3,
+      dropThreshold: 0.5,
       protect: [],
       protectCore: false,
       coreGrace: 0.5,
@@ -318,13 +315,17 @@ type AgentState = {
   lastCleanupTurn?: number
   /** 已结束的轮数（自增，仅用于展示"这是第几轮） */
   turns: number
+  /**
+   * turn-stopping 去重标记（毫秒时间戳）。
+   * agent/status idle 是 turn-stopping 的兜底（reject/异常结束不走 turn-stopping），
+   * 正常一轮两个事件都会到达；5s 内的第二次调用视为同一轮的重复，避免 turns 双计。
+   */
+  lastTurnEndAt?: number
   /** 当前生效的 restrict disposer */
   dispose?: () => void
   /** 上次编译出的 allow 集合（变了才重建，避免无谓的 tools/change 抖动） */
   applied?: string
 }
-
-const MATCH_PREFIX = (): boolean => true
 
 /** 一条被门禁接纳的群消息（FIFO 队列元素） */
 type GateItem = {
@@ -351,6 +352,8 @@ type GateReceipt = {
 
 /** 每个 agent 一条门禁状态（与 states 同构、按 agent 隔离） */
 type AgentGate = {
+  /** 投递连续失败次数（上限 5，超限丢弃并 warn） */
+  retries?: number
   /** 排队中（不含正在处理的那条） */
   queue: GateItem[]
   /** 正在处理的那条（已投递、尚未 turn 结束） */
@@ -406,6 +409,8 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
 
   // ── 群消息门禁（与 states 并列，互不干扰） ──
   const gates = new Map<string, AgentGate>()
+  // gate 配置防御性解析：Config 里该对象缺 .default()，宿主省略整段时直接访问会炸。
+  const gateConfig = config.gate ?? { enabled: true, limit: 5, showInUi: true }
 
   const gateOf = (agentId: string): AgentGate => {
     let gate = gates.get(agentId)
@@ -425,8 +430,8 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
   const statusOf = (agentId: string): GateStatus => {
     const gate = gates.get(agentId)
     return {
-      enabled: config.gate.enabled,
-      limit: config.gate.limit,
+      enabled: gateConfig.enabled,
+      limit: gateConfig.limit,
       current: gate?.current?.id ?? null,
       currentText: gate?.current ? summarize(gate.current.text) : null,
       queued: (gate?.queue ?? []).map((item) => ({
@@ -474,17 +479,25 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
 
   /** 处理下一条：busy 时不动作，保证串行 */
   const pump = (agentId: string): void => {
-    if (!config.gate.enabled) return
+    if (!gateConfig.enabled) return
     const gate = gateOf(agentId)
     if (gate.current) return
     const next = gate.queue.shift()
     if (!next) return
     gate.current = next
     if (!deliver(agentId, next)) {
-      // 投递失败：放回队首（不丢消息），稍后重试一次
+      // 投递失败：放回队首（不丢消息），稍后重试；上限 5 次，仍失败则丢弃并留痕，
+      // 否则坏消息每 250ms 无限重试、刷屏且永不出队。
+      gate.retries = (gate.retries ?? 0) + 1
       gate.queue.unshift(next)
       gate.current = undefined
       if (gate.timer) clearTimeout(gate.timer)
+      if (gate.retries > 5) {
+        gate.retries = 0
+        ctx.logger?.warn?.(`[dsh-tool-toggle] gate delivery failed 5 times, dropping message id=${next.id}`)
+        pump(agentId)
+        return
+      }
       gate.timer = setTimeout(() => {
         gate.timer = undefined
         pump(agentId)
@@ -503,8 +516,8 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     agentId: string,
     input: { id?: string; from?: string; text: string },
   ): { accepted: boolean; detail: string; length: number; limit: number; position?: number } => {
-    const limit = config.gate.limit
-    if (!config.gate.enabled) {
+    const limit = gateConfig.limit
+    if (!gateConfig.enabled) {
       const item: GateItem = {
         id: input.id ?? `gate-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         from: input.from ?? 'unknown',
@@ -565,6 +578,13 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
 
   ctx.on('agent/status', (payload: { agent?: { id: string }; status?: string }) => {
     if (!payload?.agent || payload.status !== 'idle') return
+    // 兜底去重：normal 轮 turn-stopping 已收口（5s 内）则 idle 不再重复计数；
+    // reject/异常结束没走 turn-stopping，lastTurnEndAt 是旧的或缺失，照常处理。
+    const idleState = states.get(payload.agent.id)
+    if (idleState?.lastTurnEndAt !== undefined && Date.now() - idleState.lastTurnEndAt < 5000) {
+      finishTurn(payload.agent.id)
+      return
+    }
     endTurnScope(payload.agent.id)
     finishTurn(payload.agent.id)
   })
@@ -576,7 +596,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
    * 所以这里只能记录「这条没走门禁」，既不能拒绝、也不能改它在宿主队列里的位置。
    */
   ctx.on('agent/inbox/inserted', (payload: { agent?: { id: string }; message?: unknown }) => {
-    if (!config.gate.enabled || !config.gate.showInUi) return
+    if (!gateConfig.enabled || !gateConfig.showInUi) return
     const agentId = payload?.agent?.id
     if (!agentId) return
     const gate = gateOf(agentId)
@@ -608,8 +628,8 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     ;(ctx as unknown as { provide: (name: string, value: unknown) => () => void }).provide('groupGate', {
       status: (agentId: string) => statusOf(agentId),
       enqueue,
-      limit: () => config.gate.limit,
-      enabled: () => config.gate.enabled,
+      limit: () => gateConfig.limit,
+      enabled: () => gateConfig.enabled,
     })
   }
 
@@ -656,37 +676,40 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
    *       > **允许**（coreTools / defaultAllow / policyAllow / extra / turnExtra）。
    * 禁止用模式串匹配，所以 `off` 一次就能关掉一组同前缀的工具。
    */
-  const compile = (agentId: string, state: AgentState): string[] => {
-    const known = knownOf(agentId)
-    const configuredCore = config.coreTools ?? []
-    // 本安装形态实际可以 restrict 的全局工具名（restrictableNames）。
+  /**
+   * 本安装形态实际放行的核心集（compile 与 runCleanup 共用同一份）。
+   * 显式 coreTools 完全尊重；否则按 CORE_CANDIDATES 交集 → pickBasicCore 自适应。
+   */
+  const pickCore = (agentId: string): string[] => {
     const agentForView = ctx.agents?.get?.(agentId)
     const restrictableView = agentForView
       ? (ctx.tools?.view?.(agentForView) as unknown as { restrictableNames?: Set<string> })
       : undefined
     const restrictable: Set<string> | undefined = restrictableView?.restrictableNames
-    const allow = new Set<string>()
-    if (configuredCore.length > 0) {
-      // 显式配置 coreTools：完全尊重，不做任何自动补。
-      for (const name of configuredCore) allow.add(name)
-    } else if (restrictable) {
-      // 默认核心集自适应 —— 绝不把 knownNames 里第一个能用的工具塞进来。
-      // 1) 先按 CORE_CANDIDATES 取交集；有就只放这些。
-      const corePresent = CORE_CANDIDATES.filter((name) => restrictable.has(name))
-      if (corePresent.length > 0) {
-        for (const name of corePresent) allow.add(name)
-      } else {
-        // 2) 交集为空：按「基础工具优先」从 restrictable 里补，acp_/dsh_browser_/weather 一律不挑。
-        const picked = pickBasicCore(restrictable)
-        for (const name of picked) allow.add(name)
-        if (picked.length === 0) {
-          ctx.logger?.warn?.('[dsh-tool-toggle] 本安装形态没有可自动放行的基础工具（read/edit/pwsh/ops_ 等），默认核心集只保留 SELF_TOOLS；请用 tool_toggle 打开所需分组')
-        }
-      }
-    } else {
-      // 拿不到 restrictableNames（极少见）：退回 CORE_CANDIDATES，交给后面的过滤兜底。
-      for (const name of CORE_CANDIDATES) allow.add(name)
+    const configuredCore = config.coreTools ?? []
+    if (configuredCore.length > 0) return configuredCore
+    if (!restrictable) return [...CORE_CANDIDATES]
+    const corePresent = CORE_CANDIDATES.filter((name) => restrictable.has(name))
+    if (corePresent.length > 0) return corePresent
+    const picked = pickBasicCore(restrictable)
+    if (picked.length === 0) {
+      ctx.logger?.warn?.('[dsh-tool-toggle] 本安装形态没有可自动放行的基础工具（read/edit/pwsh/ops_ 等），默认核心集只保留 SELF_TOOLS；请用 tool_toggle 打开所需分组')
     }
+    return picked
+  }
+
+  const compile = (agentId: string, state: AgentState): string[] => {
+    const known = knownOf(agentId)
+    // 本安装形态实际可以 restrict 的全局工具名（用于滤掉配置里不存在的 core 名字）
+    const restrictable = (() => {
+      const agentForView = ctx.agents?.get?.(agentId)
+      const view = agentForView
+        ? (ctx.tools?.view?.(agentForView) as unknown as { restrictableNames?: Set<string> })
+        : undefined
+      return view?.restrictableNames
+    })()
+    const allow = new Set<string>()
+    for (const name of pickCore(agentId)) allow.add(name)
     // 显式配置里可能有本安装形态不存在的名字：restrict() 见到不认识的 global 会抛
     // "names unknown global tools"，applyTo 吞掉后插件零效果。按「不存在」滤掉并 warn。
     if (restrictable) {
@@ -1153,7 +1176,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       dropThreshold: cleanupConfig.dropThreshold,
       candidates: names.map((name) => ({ name, description: descriptionOf.get(name) ?? '' })),
       usage: Object.fromEntries(state.usage),
-      core: config.coreTools ?? [],
+      core: pickCore(agentId),
       protectCore: cleanupConfig.protectCore === true,
       coreGrace: cleanupConfig.coreGrace ?? 0.5,
       pinned: [...new Set([...state.pinned, ...expandEntries(agentId, new Set(cleanupConfig.protect ?? []), known)])],
@@ -1174,7 +1197,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
   }
 
   const cleanupConfig = config.cleanup
-    ?? { enabled: true, lookbackTurns: 5, dropThreshold: 0.3, protect: [], protectCore: false, coreGrace: 0.5, pendingExpiryTurns: 2, expiry: { mode: 'call', stableTurns: 2 } }
+    ?? { enabled: true, lookbackTurns: 5, dropThreshold: 0.5, protect: [], protectCore: false, coreGrace: 0.5, pendingExpiryTurns: 2, expiry: { mode: 'call', stableTurns: 2 } }
 
   // expiry.mode 校验：只有 'call' 已实现；'turn'/'ttl' 是配置位 —— 回退默认并留 warn，
   // 不静默改变行为（配置非法同样回退 'call'）。
@@ -1192,6 +1215,10 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
   if (diagnostics || cleanupConfig.enabled) {
     ctx.on('agent/pre-step', (payload: any, next: () => Promise<unknown>) => {
       const agentId = String(payload?.agent?.id ?? '')
+      // 新轮的任何一步都说明上一轮已收口：清掉去重标记，让本轮末尾的
+      // turn-stopping/idle 计一轮而不是被 5s 窗口吞掉（快速连转时尤其重要）。
+      const preState = states.get(agentId)
+      if (preState) preState.lastTurnEndAt = undefined
       if (cleanupConfig.enabled) {
         // fail-open：清理逻辑炸了就保持原集合，绝不打断回合（只 warn 一次）
         try {
@@ -1208,6 +1235,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
             const denied = evaluateExpiry(state.expiry, {
               turn,
               stableTurns: expiryConfig.stableTurns,
+              pendingRetentionTurns: cleanupConfig.pendingExpiryTurns ?? 2,
               usage: Object.fromEntries(state.usage),
             })
             const next = new Set(denied)
@@ -1238,6 +1266,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
   ctx.on('agent/created', ({ agent }: { agent: { id: string } }) => {
     if (!agent) return
     stateOf(agent.id)
+    stateOf(agent.id).lastTurnEndAt = undefined
     applyTo(agent.id)
   })
 
@@ -1455,9 +1484,10 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
               : state.turnDenied
         for (const t of targets) bucket.add(t)
         if (args.action === 'on') {
-          // 用户/模型明确要开：从强制卸载集合里摘掉，并且会话级开启视为 pin
+          // 用户/模型明确要开：从强制卸载集合 + 调用级临时禁止里摘掉，会话级开启视为 pin
           for (const name of expandEntries(agentId, new Set(targets), knownOf(agentId))) {
             state.forceDenied.delete(name)
+            state.expiryDenied.delete(name)
             if (scope === 'session') state.pinned.add(name)
           }
         }
@@ -1479,6 +1509,10 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
         state.forceDenied.clear()
         state.pinned.clear()
         state.lastCleanupTurn = undefined
+        // 调用级临时令牌随会话重置：未回结果队列丢弃（结果不会再来），
+        // 否则 reset 后下一轮 pre-step 会把永不到来的 pending 重新算进 expiryDenied。
+        state.expiryDenied.clear()
+        state.expiry.pending.clear()
         applyTo(agentId)
       }
 
@@ -1487,7 +1521,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       const known = view ? [...view.knownNames].sort() : []
       const visible = view ? [...view.visible.keys()].filter((n) => n !== 'run_code').sort() : []
       const hidden = known.filter((n) => !visible.includes(n) && n !== 'run_code')
-      const gate = config.gate.showInUi ? statusOf(agentId) : undefined
+      const gate = gateConfig.showInUi ? statusOf(agentId) : undefined
       return {
         visible,
         hidden,

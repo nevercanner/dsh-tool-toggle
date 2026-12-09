@@ -85,7 +85,9 @@ export function textOfEvent(data: any): string {
 
 /** 从 `tool/result` 事件里取 callId（宿主不同版本的字段位置不一样） */
 function callIdOfResult(data: any): string {
-  return String(data?.callId ?? data?.message?.toolCallId ?? data?.message?.source?.callId ?? '')
+  // 与 index.ts 的 expiry 扫描同口径：message.toolCallId 优先（callId 挂在消息上），
+  // data.callId 只是兜底；两边顺序不一致会让同一 result 一方判已回、另一方判在飞。
+  return String(data?.message?.toolCallId ?? data?.message?.source?.callId ?? data?.callId ?? '')
 }
 
 /**

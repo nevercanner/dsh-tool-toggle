@@ -65,7 +65,7 @@ export type Diagnostics = {
   record(entry: Omit<ToolUsageRecord, 'ts' | 'estimator'>): void
   /** 已写入行数（测试断言用） */
   count(): number
-  /** 首次写入时才知道的真实路径（绝对化后的） */
+  /** 诊断 JSONL 的落盘路径（构造时传入；本模块不碰 cwd 语义，不承诺绝对化） */
   resolvedPath(): string
 }
 

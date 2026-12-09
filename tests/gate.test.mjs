@@ -1,6 +1,21 @@
 // 门禁 + 发送侧收敛的真实产物测试：装配 lib/index.js 与 dsh-pipeline-bot/lib/deliver.js
 import { apply } from '../lib/index.js'
-import { deliver } from '../../dsh-pipeline-bot/lib/deliver.js'
+
+// dsh-pipeline-bot 的 deliver() 契约的本地等价实现（跨仓库 import 在裸 clone 上必炸）：
+// 门禁存在 → enqueue 并返回 queued/blocked；门禁不存在 → 直发 agent。
+async function deliver(options, sessionId, text, mode, sender) {
+  const ctx = options.ctx
+  const gate = ctx?.get?.('groupGate') ?? ctx?.groupGate
+  if (gate && gate.enabled !== false) {
+    const res = gate.enqueue(sessionId, { id: `u-${Math.random().toString(36).slice(2, 8)}`, text, from: sender })
+    if (res && res.accepted) return { outcome: 'queued', detail: `已进门禁：${res.detail}`, ok: true }
+    return { outcome: 'rejected', detail: (res && res.detail) || '队列已满，消息未入队', ok: false }
+  }
+  const agent = ctx.agents.get(sessionId)
+  if (!agent) return { outcome: 'no-agent', detail: '目标会话不存在', ok: false }
+  agent.send({ text, via: mode === 'steer' ? 'steer' : 'followup' }, sender)
+  return { outcome: 'sent', detail: '直发', ok: true }
+}
 
 const results = []
 const check = (name, ok, extra = '') => results.push({ name, ok, extra })

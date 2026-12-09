@@ -1,3 +1,16 @@
+## [0.5.6] - 2026-12-09
+
+### 修复：外部核查发现的 P0/P1——expiry 永久锁死、轮次双计、core 传参错位、默认阈值口径失真
+
+- 病灶（P0①②）：`expiry.pending` 只有 `tool/result` 到达才出队，没有按轮次的过期回收——结果永不返回（用户中断/agent 被 kill/落盘截断）会让 pending 记录永生，工具进 `expiryDenied` 后永久锁死（`usage.lastUsedTurn` 永不更新，deny 条件永真）；且 `action:"on"`/`"reset"` 只清 `forceDenied`，不碰 `expiryDenied`，模型连自救的开关都看不见。
+- 改法：`evaluateExpiry` 新增 `pendingRetentionTurns`（默认 2，与 `cleanup.pendingExpiryTurns` 同口径）——驻留窗口（`stableTurns`）外再超龄的未回调用直接出队记 `done`，工具恢复可用；`action:"on"` 从 `forceDenied` **和** `expiryDenied` 里摘除；`action:"reset"` 一并清 `expiryDenied` + 丢弃未回队列。
+- 病灶（P1⑦）：`agent/turn-stopping` 与 `agent/status idle` 对同一轮各调一次 `endTurnScope`，`state.turns += 1` 在空判断之前，正常一轮 +2，`resolveTurn` 的 fallback 与 `lastCleanupTurn` 去重全建在错位的计数上。改法：idle 兜底加 5s 去重（turn-stopping 已收口则不再计数）；新轮的任何 `agent/pre-step` 与 `agent/created` 重置标记，快速连转不再吞轮。
+- 病灶（P1⑨）：`runCleanup` 传 `core: config.coreTools`（默认 `[]`），真正放行的是 `compile` 里 `pickBasicCore` 自适应挑的核心集——planCleanup 眼里默认没有 core，`protectCore`/`coreGrace` 整套机制空转。改法：抽 `pickCore(agentId)`，`compile` 与 `runCleanup` 共用同一份。
+- 病灶（P1⑧）：`history.ts` 与 `index.ts` 取 callId 顺序相反（`data.callId` 优先 vs `message.toolCallId` 优先），同一 result 可能一边判已回、一边判在飞。统一为 `message.toolCallId → message.source.callId → data.callId`。
+- 病灶（P0③）：默认 `dropThreshold: 0.3` 达不到 README 宣称的硬指标（README 自认要 0.5 才收敛），门槛测试却用非默认 `0.5` 给默认值背书。改法：默认改 `0.5`，补 `.min(0).max(1)` 范围校验，README 口径同步。
+- 其他：gate 配置防御性解析（缺 `.default()` 时宿主省略整段会炸）+ 投递重试上限 5 次（防坏消息 250ms 无限重试刷屏）；删死代码 `ALWAYS_VISIBLE`/`MATCH_PREFIX`；`tests/gate.test.mjs` 去掉跨仓库 import（裸 clone 跑不了测试），deliver 契约本地等价实现；补 `build:client`（tsdown）脚本与 devDep，client 面板不再是无构建的死代码。
+- 验证：`npm run verify` 全绿（check 干净 + 全部测试套件通过，新增 E5c 驻留期外回收断言）；`tests/expiry.test.mjs` 的 E2/E5 断言按有界 deny 窗口（`stableTurns ≤ age < stableTurns+retention`）改写，E5c 覆盖回收路径。
+
 ## [0.5.5] - 2026-12-09
 
 ### 安全：脱敏 fixture 里从真实会话带进来的微信 AppID/AppSecret（GitHub secret scanning 告警）

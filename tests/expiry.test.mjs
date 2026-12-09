@@ -45,12 +45,12 @@ const check = (name, ok, detail = '') => {
   const usage = { grep: { lastUsedTurn: 12, count: 4 } }
   const denied = evaluateExpiry(state, { turn: 12, stableTurns: 2, usage })
   check('E2a 最近 2 轮仍在用 → 稳定，不禁止', denied.length === 0, `denied=${denied.join(',')}`)
-  const usage2 = { grep: { lastUsedTurn: 9, count: 4 } } // 12-9=3 ≥ 2：不在稳定窗口
-  const denied2 = evaluateExpiry(state, { turn: 12, stableTurns: 2, usage: usage2 })
+  const usage2 = { grep: { lastUsedTurn: 10, count: 4 } } // turn 13 - 10 = 3 ≥ 2：不在稳定窗口
+  const denied2 = evaluateExpiry(state, { turn: 13, stableTurns: 2, usage: usage2 }) // age=3：deny 窗口内（< stable+retention=4）
   check('E2b 超出稳定窗口且结果未回 → 临时禁止', denied2.join(',') === 'grep', `denied=${denied2.join(',')}`)
   // 结果回来了：出队后 pending 空 → 不再禁止（不管 usage）
   expiryDequeue(state, 'c1', 400)
-  const denied3 = evaluateExpiry(state, { turn: 12, stableTurns: 2, usage: usage2 })
+  const denied3 = evaluateExpiry(state, { turn: 13, stableTurns: 2, usage: usage2 })
   check('E2c 结果到达出队后不再禁止', denied3.length === 0, `denied=${denied3.join(',')}`)
 }
 
@@ -85,11 +85,18 @@ const check = (name, ok, detail = '') => {
   const state = createExpiryState()
   expiryEnqueue(state, { callId: 'c1', name: 'read', turn: 1 })
   expiryEnqueue(state, { callId: 'c2', name: 'grep', turn: 1 })
-  let denied = evaluateExpiry(state, { turn: 5, stableTurns: 2, usage: {} })
+  let denied = evaluateExpiry(state, { turn: 3, stableTurns: 2, usage: {} }) // age=2：deny 窗口内
   check('E5a 超窗且未回 → 两个都禁', denied.join(',') === 'grep,read', `denied=${denied.join(',')}`)
   expiryDequeue(state, 'c1', 90) // read 结果到达
-  denied = evaluateExpiry(state, { turn: 5, stableTurns: 2, usage: {} })
+  denied = evaluateExpiry(state, { turn: 3, stableTurns: 2, usage: {} })
   check('E5b read 出队后只剩 grep（重算，不是摘一个）', denied.join(',') === 'grep', `denied=${denied.join(',')}`)
+
+  // E5c 驻留期外回收：配置 pendingRetentionTurns 后，超龄未回调用不再永久 deny，
+  // 出队记 done、工具恢复可用（否则「结果永不返回」会把工具永久锁死）。
+  const state2 = createExpiryState()
+  expiryEnqueue(state2, { callId: 'k1', name: 'read', turn: 1 })
+  let denied2 = evaluateExpiry(state2, { turn: 5, stableTurns: 2, usage: {}, pendingRetentionTurns: 2 }) // age=4 = stable+retention → 回收
+  check('E5c 驻留期外未回调用被回收（不再 deny）', denied2.length === 0 && state2.pending.size === 0 && state2.done.has('k1'), `denied=${denied2.join(',')} pending=${state2.pending.size}`)
 }
 
 console.log(`\n${passed} passed, ${failed} failed`)
