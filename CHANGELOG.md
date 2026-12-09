@@ -1,3 +1,12 @@
+## [0.5.9] - 2026-12-10
+
+### 修复复核发现的 build 脚本 Windows 失败 + README 重复键 + 补 turns 回归测试
+
+- **build:client 在 Windows + tsdown 已装时失败（复核实测）**：`spawnSync` 直接执行 `.cmd` 抛 EINVAL（`status=null error=EINVAL`），错误被静默吞成 exit 1——完整依赖的机器上默认 `npm run build` 是坏的。修法：`scripts/build-client.mjs` Windows 分支加 `shell: true`，错误显式打印。实测 tsdown 装/未装两种状态 build 均 exit 0。
+- **README 配置示例两个同级 `expiry:` 键**：v0.5.6 加 `pendingRetentionTurns` 时插了一个 `expiry:` 块，原 `mode/stableTurns` 的 `expiry:` 块还在——YAML 重复键，后者覆盖，新键从示例配置里消失（照抄文档配 0/5 无效）。修法：合并成单块。
+- **turns 双计补回归测试**：`tests/gate.test.mjs` 块 9——turn-stopping 后 5s 内的 idle 兜底不得让 `turn.number` +2（此前零覆盖，正是 v0.5.6 假修逃过 verify 的原因）。
+- 已知限制（如实记录）：idle 去重是 5s 窗口（`Date.now() - lastTurnEndAt < 5000`）——turn-stopping 到 idle 间隔超过 5s（慢会话/挂起）仍会 +2；窗口内修好，不是无条件修好。
+
 ## [0.5.8] - 2026-12-10
 
 ### 修复：运行期打开「工具表里还没有的工具」会让 restrict 整体失效（其他会话申请工具失败的根因）

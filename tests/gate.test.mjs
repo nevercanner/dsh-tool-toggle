@@ -327,6 +327,21 @@ function makeHost(gateConfig) {
   // 已知工具仍然收窄生效
   check('8d 已知 core 仍在 allow', restrictCalls.some((c) => c.allow.includes('read') && c.allow.includes('tool_permission')))
 }
+// ── 9) turns 双计回归：turn-stopping 后 idle 兜底不得重复计数 ───────────
+{
+  const host = makeHost()
+  const a = host.ensureAgent('a1')
+  host.fire('agent/created', { agent: a })
+  const tools = host.ctx.__allTools
+  const perm = tools.find((t) => t.name === 'tool_permission')
+  const exec = { agent: { id: 'a1', ctx: host.ctx } }
+  const before = await perm.execute({ action: 'list' }, exec)
+  host.fire('agent/turn-stopping', { agent: a })
+  host.fire('agent/status', { agent: a, status: 'idle' }) // 5s 内：同一轮的兜底，不得 +1
+  const after = await perm.execute({ action: 'list' }, exec)
+  check('9a turn-stopping + idle 双触发后 turns 只 +1', after.turn.number === before.turn.number + 1, `before=${before.turn.number} after=${after.turn.number}`)
+}
+
 // ── 汇总 ────────────────────────────────────────────────
 let pass = 0
 for (const r of results) {

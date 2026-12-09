@@ -61,11 +61,10 @@ cleanup:                                        # 每轮强制清理（阶段二
   protectCore: false                            # 默认 false：没在用的 core 也会被清
   coreGrace: 0.5                                # core 的宽松阈值乘子（0.5 = 只需一半分数就留）
   pendingExpiryTurns: 2                         # 未回调用在 chain 里的驻留期（轮）；0 = 永不回收
-  expiry:
-    pendingRetentionTurns: 2                   # 调用级令牌：结果未回的驻留窗口外再宽限的轮数，超龄出队回收（默认 2）
-  expiry:                                        # 调用级临时令牌（阶段四）
-    mode: call                                   # 只有 'call' 已实现；'turn'/'ttl' 是配置位，配了回退 'call' 并 warn
-    stableTurns: 2                               # 连续 K 轮在用保持稳定（lastUsedTurn 落在最近 K 轮内不临时禁止）
+  expiry:                                      # 调用级令牌（结果未回 → 临时禁止 → 驻留窗口外回收）
+    mode: call                                   # 只实现了 'call'；其余值回退 'call' 并 warn
+    stableTurns: 2                               # 连续 K 轮在用保持稳定
+    pendingRetentionTurns: 2                   # 驻留窗口外再宽限的轮数，超龄未回调用出队回收（默认 2）
 ```
 
 ### 会话中途接入的工具（`tools/change` 同步）

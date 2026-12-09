@@ -15,5 +15,15 @@ if (!existsSync(tscShim)) {
   process.exit(0)
 }
 
-const result = spawnSync(process.platform === 'win32' ? localCmd : local, ['-c', 'tsdown.config.ts'], { stdio: 'inherit' })
+// Windows 上 .cmd 不能被 spawnSync 直接执行（EINVAL），必须 shell:true；
+// 其它平台直接执行 JS 入口。错误显式打印，不再静默 exit 1。
+const isWindows = process.platform === 'win32'
+const result = spawnSync(isWindows ? localCmd : local, ['-c', 'tsdown.config.ts'], {
+  stdio: 'inherit',
+  shell: isWindows,
+})
+if (result.error) {
+  console.error(`build:client failed: ${result.error.message}`)
+  process.exit(1)
+}
 process.exit(result.status ?? 1)
