@@ -40,7 +40,10 @@ v0.2.0 起这层开关有了「每轮默认」语义：可以让某轮**临时**
 ## 配置
 
 ```yaml
-coreTools: [read, edit, todo_write, skill]      # 默认只放 4 个最高频工具，其余按需打开
+coreTools: []                                   # 默认留空=自适应：先按内置候选(read/edit/todo_write/skill)取本安装形态交集；
+                                                # 交集为空时按「基础工具优先」自动补（精确名 read/edit/pwsh/bash/todo_write/skill →
+                                                # 前缀 ops_/dev_/agent_teams_/dsh_bus_/pipeline_/team_task_/file_/fs_），上限 4 个；
+                                                # weather / acp_* / dsh_browser_* 永不入选；挑不到才退回两个自工具 + warn
 defaultAllow: []                                # 会话默认允许（模式）
 defaultDeny: []                                 # 会话默认禁止（模式），优先于 allow
 turnScoped: true                                # true = 临时开关轮末回收
@@ -238,6 +241,12 @@ v0.3 把两个默认值一起改掉，硬指标直接在默认配置下成立：
 | **v0.3 默认**：`coreTools` 4 个 + `protectCore:false` + `coreGrace:0.5` | **0.00%**（0/357 token） | **0.00%**（1,497 token，省 96.00%） | 没在用的 core 也清；用过的 core 靠 `coreGrace` 稳留 |
 | 旧默认：`coreTools` 12 个 + `protectCore:true` | 39.87%（358/898） | 59.96%（3,739 token） | core 全常开，短会话里 6–8 个从没被调用 = 结构性死重 |
 
+> **口径说明（防误读）**：表中第二列「真实会话」是 **fixture 复跑**口径（`npm run tools:fixture` 造的样本会话），不是某次活会话的账单实测。活会话能否省下这笔，取决于 `restrict` 是否成功施加：若 `coreTools` 含本安装形态不存在的工具名，`restrict()` 会抛 `names unknown global tools` 并被 `applyTo` 吞掉——插件装着但零效果（实测根因：本形态 restrictableNames 里 `read`/`edit`/`todo_write`/`skill` 一个都没有）。当前版本起 `coreTools` 默认留空，内置候选按 `restrictableNames` 自适应过滤，未知名按「本安装形态不存在」处理而不是让整个 restrict 失败。
+交集为空时**不会**退回「全开」或「塞一个能用的工具」，而是按「基础工具优先」顺序（精确名 `read/edit/pwsh/bash/todo_write/skill` →
+前缀 `ops_/dev_/agent_teams_/dsh_bus_/pipeline_/team_task_/file_/fs_`）从 `restrictableNames` 里挑最多 4 个，且 `weather`、`acp_*`、
+`dsh_browser_*` 这类非通用工作工具永不入选——避免「核心集自适应」却把 `weather` 塞进来的意外存活。若连基础工具都挑不到，
+allow 只留两个自工具并打 warn：逃生舱仍在，但新会话默认不该是零工具。
+
 `coreGrace` 的作用：core 的判定阈值是 `dropThreshold × coreGrace`（默认 0.15），所以 core 只需很弱的信号就留——
 本轮 query 里出现相关词、或 `lookbackTurns` 内调用过一次，就不会被摘。真正一次没用过的才清。
 想要「核心工具永远在请求里」的老行为，把 `protectCore` 设回 `true` 并自行加长 `coreTools` 即可，代价见上表第二行。
@@ -280,7 +289,7 @@ npm run tools:matrix -- --session <会话.zstd 或 .jsonl> [--session <第二个
 
 口径（三条都必须记住，否则数字会被误读）：
 
-1. **分母是「非 core」**。默认 `coreTools`（`read/edit/todo_write/skill`）**不会**被放开：
+1. **分母是「非 core」**。测量当时的默认 `coreTools`（`read/edit/todo_write/skill`）**不会**被放开（当前版本 `coreTools` 默认已留空改自适应，此处是 v0.3 测量口径）：
    插件的 `compile()` 把 core 当底色，清理只决定**额外**开哪些。所以「整段会话没调用过的
    core」在真实的 `allow` 里根本不在 —— 那部分是本插件本来就要付的固定成本，算进「清理
    没清干净」是错的归因。`dead(全量)` 也一并输出，供与阶段一口径对照。

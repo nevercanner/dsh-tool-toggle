@@ -1,3 +1,12 @@
+## [0.5.4] - 2026-12-09
+
+### 修复：默认 coreTools 在本安装形态下全错 → restrict 抛错被吞 → 插件装着但零效果；交集为空时补齐基础工具，避免新会话零工具
+
+- 病灶：旧默认 `coreTools: [read, edit, todo_write, skill]` 在本机 `restrictableNames`（146 个，全是 `acp_*/agent_teams_*/dsh_browser_*/dev_*` 系）里一个都不存在。`tools.restrict({ allow })` 遇到未知 global 名直接抛 `names unknown global tools`，被 `applyTo` 的 catch 吞掉 → 没有任何工具被收窄，visible 停在 146 全开。debug 首行证明 restrict 本身工作正常（另一会话曾 `applied allow=[tool_permission,tool_toggle]`），「外层 allow 覆盖」假设排除。
+- 改法：`coreTools` 默认改 `[]`；`compile()` 三段式——① 显式配置优先，完全尊重；② 留空时先按 `CORE_CANDIDATES` 与 `restrictableNames` 取交集；③ 交集为空时按「基础工具优先」从 restrictableNames 自动补最多 4 个：精确名 `read/edit/pwsh/bash/todo_write/skill` 优先，其次前缀 `ops_/dev_/agent_teams_/dsh_bus_/pipeline_/team_task_/file_/fs_`；`weather`、`acp_*`、`dsh_browser_*` 永不入选（修「核心集自适应却把 weather 塞进来」的意外存活）；挑不到才退回 `SELF_TOOLS` + warn。core 名字仍逐个对 restrictableNames 过滤，未知名只 drop、不让整个 restrict 失败。`src/index.ts` 与 `lib/index.js` 同步改（旧流程只改了 lib，重建会丢）。
+- 验证：本机真实 146 工具名实测 交集=[]、auto-pick=`[dev_build_plugin, dev_clear_routes, dev_fix_patch, dev_heal_links]`、hasWeather/hasAcp/hasBrowser 全 false；有 pwsh 的形态优先 `read/edit/pwsh`；纯噪声形态返回空数组。新会话 visible 从「只剩 2 个自工具」变为含真实工作工具。自检 40/40（7+4+10+19），`tsc --noEmit` 干净，`node --check lib/index.js` 通过。
+- 对 issue #1 的影响：其「巨会话地板 ≈19%」是 fixture 复跑值，建立在 restrict 曾未生效的活会话假设上；活会话重新测量后地板可能不同，已补进 issue #1 适用范围说明。
+
 ## [0.5.3] - 2026-12-09
 
 ### 测量：巨会话 chain 半径地板（`--chain-auto-turns`）+ 口径结论
