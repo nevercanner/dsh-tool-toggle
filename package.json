@@ -1,6 +1,6 @@
 {
   "name": "@dsh-external/dsh-tool-toggle",
-  "version": "0.5.5",
+  "version": "0.5.6",
   "description": "DSH 会话内工具权限开关：每轮可指定默认允许/禁止哪些工具，临时打开的工具轮末自动回收，隐藏即从 schema 移除省 token",
   "type": "module",
   "main": "./lib/index.js",
