@@ -1,3 +1,12 @@
+## [0.5.8] - 2026-12-10
+
+### 修复：运行期打开「工具表里还没有的工具」会让 restrict 整体失效（其他会话申请工具失败的根因）
+
+- 病灶：`compile()` 只把 **core** 名字对 `restrictableNames` 滤一遍；`tool_permission on` 写进 `extra/turnExtra` 的名字（如注入器 watchdog 清场后的 `dev_inject_plugin`）直接进 allow。宿主 `restrict()` 见到未知 global 名抛 `names unknown global tools`，`applyTo` 吞掉后 `state.applied` 永不落盘——**整个 allow 集合失效，连已知的 core/自工具一起看不到**，下一轮每次 applyTo 都重抛。用户「打开一个还没注册的工具」反而把会话打回全开/零收窄状态，表现为「申请了工具但永远不生效」。
+- 改法：`compile()` 末尾对**全部** allow 条目按 `restrictableNames` 过滤，未知名 drop + warn（fail-open：宁可少放一个，也不让 restrict 整体抛错）。core 过滤保留（更早的路径）。
+- 测试：`tests/gate.test.mjs` 新增块 8——宿主 restrict 对未知名抛错（真实 dsh-tools 行为），断言打开 `dev_inject_plugin` 后 restrict 仍被调用、allow 只含已知名、已知 core 不受影响。48/48。
+- 触发场景：注入器 watchdog `purge-stale-tools` 清掉 dev_* 工具后、工具重注册前的窗口期里开工具——现在 fail-open 而不是整体失效。
+
 ## [0.5.7] - 2026-12-09
 
 ### 修复 v0.5.6 的三处假修/遗漏（复核发现）+ build 降级

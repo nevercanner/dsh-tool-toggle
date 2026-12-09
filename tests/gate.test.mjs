@@ -273,6 +273,60 @@ function makeHost(gateConfig) {
   check('7e 队列满时 deliver 返回 ok=false 并回执', blocked.ok === false && /队列已满/.test(blocked.detail) && /未入队/.test(blocked.detail))
 }
 
+// ── 8) 打开「本安装形态不存在」的工具不能让 restrict 整体失效（回归）──────
+{
+  // 宿主 restrict 对未知 global 名抛错（真实 dsh-tools 行为）；注入器 watchdog
+  // 清过工具表时，运行期打开的名字可能暂时不在 restrictableNames 里。
+  const handlers = new Map()
+  const known = new Set(['read', 'ops_bash', 'tool_permission', 'tool_toggle'])
+  const restrictCalls = []
+  const ctx = {
+    logger: { info() {}, warn() {} },
+    tools: {
+      restrict: (filter) => {
+        restrictCalls.push(filter)
+        for (const name of filter.allow ?? []) if (!known.has(name)) throw new Error('names unknown global tools')
+        return () => {}
+      },
+      view: () => ({ visible: new Map(), knownNames: known, restrictableNames: known }),
+      schemas: () => [],
+      register: () => () => {},
+    },
+    agents: { get: () => ({ id: 'a1', ctx: ctx, send() {} }) },
+    on: (e, fn) => { const l = handlers.get(e) ?? []; l.push(fn); handlers.set(e, l) },
+    provide: () => {},
+    effect: (fn) => fn(),
+  }
+  apply(ctx, {
+    enabled: true, coreTools: ['read'], groups: {},
+    defaultAllow: [], defaultDeny: [], turnScoped: true,
+    diagnostics: { enabled: false },
+    gate: { enabled: true, limit: 5, showInUi: true },
+  })
+  const exec = { agent: { id: 'a1', ctx } }
+  const tool = { execute: null }
+  // 找到 tool_permission（register 收集了定义）
+  // apply 内部已注册；从 ctx 无法直接取，改用第二次 apply 收集
+  let perm
+  ctx.tools.register = (d) => { if (d.name === 'tool_permission') perm = d }
+  apply(ctx, {
+    enabled: true, coreTools: ['read'], groups: {},
+    defaultAllow: [], defaultDeny: [], turnScoped: true,
+    diagnostics: { enabled: false },
+    gate: { enabled: true, limit: 5, showInUi: true },
+  })
+  check('8a tool_permission 已注册', typeof perm?.execute === 'function')
+  // 打开一个不在工具表里的名字：restrict 不能因此抛错导致整体失效
+  const r = await perm.execute({ action: 'on', names: ['dev_inject_plugin'] }, exec)
+  // 回归要点：打开未知名后 restrict 仍被调用且只含已知名（没有因抛错而整体失效）
+  const lastAllow = restrictCalls[restrictCalls.length - 1]?.allow ?? []
+  check('8b 打开未知工具不抛错（restrict 仍成功、只含已知名）', restrictCalls.length >= 1 && lastAllow.includes('read') && lastAllow.includes('tool_permission'), `restrictCalls=${restrictCalls.length} last=${lastAllow.join(',')}`)
+  check('8c restrict 调用里不再有未知名（被滤掉）',
+    restrictCalls.every((c) => (c.allow ?? []).every((n) => known.has(n))),
+    `last=${JSON.stringify(restrictCalls[restrictCalls.length - 1]?.allow)}`)
+  // 已知工具仍然收窄生效
+  check('8d 已知 core 仍在 allow', restrictCalls.some((c) => c.allow.includes('read') && c.allow.includes('tool_permission')))
+}
 // ── 汇总 ────────────────────────────────────────────────
 let pass = 0
 for (const r of results) {

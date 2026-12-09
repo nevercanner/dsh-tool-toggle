@@ -736,6 +736,17 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       ...state.turnExtra,
     ])
     for (const name of expandEntries(agentId, allowEntries, known)) allow.add(name)
+    // 运行期打开的名字也可能不在本安装形态的工具表里（注入器 watchdog 清过工具、
+    // 工具尚未重注册的窗口期）：不滤掉的话 restrict() 见到未知 global 直接抛错，
+    // applyTo 吞掉后 allow 集合整体失效——连已知的 core/自工具一起看不到，
+    // 用户「打开一个还没注册的工具」反而把整个收窄打回原形。全部按 restrictableNames 滤。
+    if (restrictable) {
+      const dropped = [...allow].filter((name) => !restrictable.has(name))
+      if (dropped.length > 0) {
+        ctx.logger?.warn?.(`[dsh-tool-toggle] allow names not present in this install, dropped: ${dropped.join(', ')}`)
+        for (const name of dropped) allow.delete(name)
+      }
+    }
     const denyPatterns = [
       ...(config.defaultDeny ?? []),
       ...state.policyDeny,
