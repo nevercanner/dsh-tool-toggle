@@ -1,3 +1,12 @@
+## [0.5.5] - 2026-12-09
+
+### 安全：脱敏 fixture 里从真实会话带进来的微信 AppID/AppSecret（GitHub secret scanning 告警）
+
+- 病灶：`tests/fixtures/matrix-giant-sample.jsonl` 在 v0.5.2（commit `ee23b81b`）加入时，从真实会话日志截取样本，未脱敏就带进了微信 AppID `wx…`（7 处）与 AppSecret（5 处）——出现在 `agent/inbox/spliced` / `user/message` / `assistant/message` / `tool/call` 的事件文本里。GitHub secret scanning 在 `matrix-giant-sample.jsonl#L15` 命中并告警。这些凭据与插件测试无关（测试只重放 `request/header.tools`），但任何有仓库读权限的人可见。
+- 改法：把 fixture 里的 AppID 与 AppSecret 逐一替换为 `wxREDACTED…` / `REDACTED_APPSECRET…` 占位串；只改事件文本字段，JSONL 结构、`request/header.tools`、seq/turn 一律不动，测试口径零影响。
+- 验证：全文搜索两个凭据串均 0 命中；JSONL 全行可解析（TOTAL_BAD=0）；`npm run verify` 40/40 全绿。
+- 提醒：凭据已在 git 历史里存在（ee23b81b 起），仅改当前文件不能从历史中抹除。建议到微信公众平台重置 AppSecret；历史清洗需 `git filter-repo` 强推（破坏性，另行决定）。
+
 ## [0.5.4] - 2026-12-09
 
 ### 修复：默认 coreTools 在本安装形态下全错 → restrict 抛错被吞 → 插件装着但零效果；交集为空时补齐基础工具，避免新会话零工具
