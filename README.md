@@ -375,6 +375,12 @@ git remote 是 `gh-proxy.com` 镜像，凭证 helper 没配（`credential.https:
 GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=D:\dsh-plugins\_gh-askpass.cmd git -c credential.helper= push origin main vX.Y.Z
 ```
 
+**发布前检查（三条并列，缺一不发）**：
+
+1. **先 fetch 确认远端**：`git fetch origin && git log --oneline HEAD..origin/main` —— 有输出说明远端被并行推进过（本仓库 v0.5.10 / v0.5.11 两次撞号都因此发生），先 rebase 再定版本号，绝不本地直接定号推。
+2. **gh-proxy push**：按上面 bat 块带 `GIT_ASKPASS` / `GIT_TERMINAL_PROMPT=0` / 清 credential helper。
+3. **tag 必须建 Release**：推 tag 与 `gh release create` 绑一步，发完 `gh release list` 回读。
+
 **推 tag 和建 Release 必须绑成一步**：`git push origin vX.Y.Z` 之后必须
 `gh release create vX.Y.Z` —— 只有 tag 没有 Release 时，市场和安装入口拿到的
 还是旧版本，等于没发（本仓库 `v0.1.1`、`v0.5.3` 都踩过：tag 推了、Release 漏建，
