@@ -1,3 +1,14 @@
+## [0.5.11] - 2026-12-10
+
+### 工具图（load-time 系统提示词段）：模型一加载就看到工具世界
+
+新增 `src/graph.ts` + `graph` 配置 + 系统提示词段注入（`inject` 增加 `systemPrompt`）：
+- 有哪些工具（分组全清单）、依赖（`graph.dependencies` 显式声明，缺省按分组口径）、怎么申请（`tool_permission on/policy`）、
+  什么情况下会被关闭（cleanup 规则原样：lookback/阈值/coreGrace/protect/expiry）、查看现状入口（`action:"list"` 的五个字段）；
+- 人用的常驻插件（提示词增强 `@lidaxi/prompt-enhance`、提问引导 `dsh-help-me-to-ask`）在图中标注「常驻开启、不归工具开关管」——
+  两者只注册 webServer/UI、不注册模型工具，清理与开关天然碰不到它们；
+- 新增 `tests/graph.test.mjs` 17 项验收（全部通过）；`tool_permission action:"list"` 输出加一行指向工具图段的提示。
+
 ## [0.5.9] - 2026-12-10
 
 ### 修复复核发现的 build 脚本 Windows 失败 + README 重复键 + 补 turns 回归测试

@@ -13,6 +13,19 @@ v0.2.0 起这层开关有了「每轮默认」语义：可以让某轮**临时**
 
 再加一层**会话默认策略**（`action:"policy"`）：`allow` / `deny` 里写工具名或前缀模式，每轮开局都按它算，无需重复声明。优先级：**禁止 > 允许 > 核心工具**。
 
+## 工具图（模型一加载就看到的工具世界）
+
+插件在**系统提示词**里注入一段「工具图」：模型不用先调一次 list 才知道有什么工具、怎么申请、什么情况会被关。段里包含：
+
+- **有哪些工具**：全部分组（group → 工具名/模式），未列出的默认隐藏；
+- **依赖关系**：显式 `graph.dependencies`（from 调用前需 to 已在场）；没配依赖时按分组口径说明「同组同进同出」；
+- **怎么申请**：`tool_permission action:"on" names=[...] / group=分组`（临时）或 `action:"policy"`（长期默认，deny 优先）；
+- **什么情况下会被关闭**：自动清理的规则原样写进图（lookback 窗口、阈值、coreGrace、protect 豁免、expiry 临时禁），模型看到工具消失时知道为什么；
+- **常驻开启（人用的）**：提示词增强（`@lidaxi/prompt-enhance`）与提问引导（`dsh-help-me-to-ask`）是 UI 插件，只给人用、不注册模型工具，不受开关/清理影响——在图中标注为常驻；
+- **查看现状**：动态部分（本轮 visible/hidden/released/expiring）走 `tool_permission action:"list"`，图只承载静态结构。
+
+配置（`graph`）：`enabled`（总开关）、`dependencies`（显式依赖）、`humanPlugins`（人用的常驻插件名单，默认两个）。
+
 ## 工具调用
 
 ```jsonc

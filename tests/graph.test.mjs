@@ -1,0 +1,55 @@
+// 工具图（load-time 系统提示词段）验收：模型一加载就要知道的信息全在段里——
+// 有哪些工具（分组）、依赖、怎么申请、什么情况下被关闭、人用的常驻插件。
+// 动态现状（本轮开/关）不在图里——那是 tool_permission action:"list" 的活。
+import { renderToolGraph } from '../lib/graph.js'
+
+const results = []
+const check = (name, ok, extra = '') => results.push({ name, ok, extra })
+
+const base = {
+  groups: { rea: ['rea-mcp'], browser: ['dsh_browser_'], subagent: ['subagent', 'send_message'] },
+  selfTools: ['tool_permission', 'tool_toggle'],
+  coreTools: [],
+  cleanup: { enabled: true, lookbackTurns: 5, dropThreshold: 0.5, protectCore: false, coreGrace: 0.5, protect: ['ops_'] },
+  dependencies: [{ from: 'send_message', to: 'subagent' }],
+  humanPlugins: ['@lidaxi/prompt-enhance（提示词增强）', 'dsh-help-me-to-ask（提问引导）'],
+  turnScoped: true,
+}
+
+const g = renderToolGraph(base)
+
+check('常驻开关工具在图里', g.includes('常驻：tool_permission / tool_toggle'))
+check('分组清单在图里（申请入口）', g.includes('rea: rea-mcp') && g.includes('browser: dsh_browser_'))
+check('核心集为空时标「自适应」而不是编名字', g.includes('核心集（自适应'))
+check('依赖关系渲染 from→to', g.includes('send_message → subagent'))
+check('怎么申请工具段存在', g.includes('### 怎么申请工具') && g.includes('action:"on"'))
+check('临时开关的回收口径（turnScoped）写进图', g.includes('turnScoped=true'))
+check('查看现状入口（list 的五个字段）', g.includes('action:"list"') && g.includes('visible') && g.includes('released') && g.includes('expiring'))
+check('关闭规则段存在（自动清理参数原样）', g.includes('### 什么情况下工具会被关闭') && g.includes('lookback=5') && g.includes('阈值=0.5'))
+check('core 宽松口径（coreGrace）写进图', g.includes('coreGrace=0.5'))
+check('protect 名单渲染为永不自动关闭', g.includes('永不自动关闭（protect/pin）: ops_'))
+check('deny 永远赢写进图', g.includes('deny 永远赢'))
+check('人用的常驻插件（提示词增强/提问引导）标为不关', g.includes('常驻开启（人用的') && g.includes('提示词增强') && g.includes('提问引导'))
+
+// cleanup.enabled=false → 不渲染自动清理行，改渲染「已关闭」说明
+const off = renderToolGraph({ ...base, cleanup: { ...base.cleanup, enabled: false } })
+check('cleanup.enabled=false → 明示自动清理已关闭', off.includes('自动清理已关闭') && !off.includes('每轮请求前自动清理'))
+
+// coreTools 显式 → 渲染名字而不是自适应
+const withCore = renderToolGraph({ ...base, coreTools: ['read', 'edit'] })
+check('显式 coreTools 渲染名字', withCore.includes('核心集（默认在场）: read, edit'))
+
+// 无依赖无 protect → 不出现空段
+const bare = renderToolGraph({ ...base, dependencies: [], cleanup: { ...base.cleanup, protect: [] } })
+check('无依赖时按分组口径说明同进同出', bare.includes('同组工具同进同出'))
+check('无 protect 时不渲染空名单段', !bare.includes('protect/pin）: '))
+
+// humanPlugins 可配（去掉后不渲染该段）
+const noHuman = renderToolGraph({ ...base, humanPlugins: [] })
+check('humanPlugins 清空 → 不渲染常驻段', !noHuman.includes('常驻开启（人用的'))
+
+let pass = 0
+for (const r of results) { if (r.ok) pass++ }
+console.log(`${pass}/${results.length} 通过`)
+for (const r of results) if (!r.ok) console.log(`FAIL ${r.name} ${r.extra}`)
+process.exit(pass === results.length ? 0 : 1)
