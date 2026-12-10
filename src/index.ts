@@ -418,6 +418,31 @@ export interface GateStatus {
   bypassed: Array<{ id: string; text: string; at: number }>
 }
 
+/**
+ * 归一化列表型入参（names / allow / deny）。
+ *
+ * 宿主 defineTool 在 execute 前严格校验 schema（dsh-tools/lib/index.js:338），
+ * 正常路径 names 一定是 string[]；但绕过校验的路径（回放、直调、旧载荷、
+ * 某些 transport 把数组序列化成字符串）可能传字符串——而 `targets.push(...names)`
+ * 对字符串会按字符展开（'shell' → s,h,e,l,l），精确名永远匹配不上，
+ * 表现为「申请了工具但工具集不变」。
+ *
+ * 字符串先试 JSON.parse（模型/传输最常见的序列化形态），失败再按逗号切。
+ */
+function normalizeStringList(value: string | string[] | undefined): string[] {
+  if (value === undefined || value === null) return []
+  if (Array.isArray(value)) return value.filter((v): v is string => typeof v === 'string')
+  if (typeof value !== 'string') return []
+  const trimmed = value.trim()
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (Array.isArray(parsed)) return normalizeStringList(parsed)
+    } catch { /* fall through to comma split */ }
+  }
+  return trimmed.split(',').map((s) => s.trim()).filter((s) => s !== '')
+}
+
 /** 一个 group 的模式是否匹配某个工具名（支持精确名 / 前缀 / 通配 agent_teams_） */
 function matchesTool(name: string, pattern: string): boolean {
   if (pattern.endsWith('*')) return name.startsWith(pattern.slice(0, -1))
@@ -1515,7 +1540,8 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
 
       if (args.action === 'on' || args.action === 'off') {
         const targets: string[] = []
-        if (args.names?.length) targets.push(...args.names)
+        const names = normalizeStringList(args.names)
+        if (names.length > 0) targets.push(...names)
         if (args.group) targets.push(`group:${args.group}`)
         if (targets.length === 0) throw new Error('provide `names` and/or `group`')
         const bucket =
@@ -1537,8 +1563,8 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
         }
         applyTo(agentId)
       } else if (args.action === 'policy') {
-        const allow = args.allow ?? []
-        const deny = args.deny ?? []
+        const allow = normalizeStringList(args.allow)
+        const deny = normalizeStringList(args.deny)
         if (allow.length === 0 && deny.length === 0) throw new Error('policy needs `allow` and/or `deny`')
         for (const p of allow) state.policyAllow.add(p)
         for (const p of deny) state.policyDeny.add(p)

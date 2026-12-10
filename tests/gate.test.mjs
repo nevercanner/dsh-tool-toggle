@@ -255,6 +255,27 @@ function makeHost(gateConfig) {
   check('6z9 轮末临时禁止同样回收', after2.turn.closed.length === 0)
 }
 
+// ── 6zs) tool_permission：字符串入参归一化（防按字符拆分）──
+{
+  const host = makeHost()
+  const a = host.ensureAgent('a1')
+  host.fire('agent/created', { agent: a })
+  const perm = host.ctx.__allTools.find((t) => t.name === 'tool_permission')
+  const exec = { agent: { id: 'a1', ctx: host.ctx } }
+  // JSON 字符串（传输把数组序列化成字符串的形态）
+  const j1 = await perm.execute({ action: 'on', names: '["ops_grep","ops_bash"]' }, exec)
+  check('6zs1 JSON 字符串 names 不按字符拆分',
+    j1.turn.opened.length === 2 && j1.turn.opened.includes('ops_grep') && j1.turn.opened.includes('ops_bash'))
+  // 逗号分隔裸字符串
+  const c1 = await perm.execute({ action: 'on', names: 'web_search, weather' }, exec)
+  check('6zs2 逗号分隔字符串 names 展开为两个工具',
+    c1.turn.opened.includes('web_search') && c1.turn.opened.includes('weather') && !c1.turn.opened.some((n) => n.length === 1))
+  // policy 的 allow/deny 同样归一
+  const p1 = await perm.execute({ action: 'policy', allow: '["mcp_"]', deny: 'web_fetch' }, exec)
+  check('6zs3 policy 的字符串 allow/deny 归一化',
+    p1.policy.allow.includes('mcp_') && p1.policy.deny.includes('web_fetch') && !p1.policy.deny.some((n) => n.length === 1))
+}
+
 // ── 7) 发送侧收敛：dsh-pipeline-bot 的 deliver() 走门禁 ──
 {
   const host = makeHost()

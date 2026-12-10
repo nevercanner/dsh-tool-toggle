@@ -50,6 +50,8 @@ v0.2.0 起这层开关有了「每轮默认」语义：可以让某轮**临时**
 
 `names` 接受三种写法：精确工具名（`ops_grep`）、前缀（`dsh_browser_`、`agent_teams*`）、分组引用（`group:web`）。
 
+`names`/`allow`/`deny` 也接受字符串形态（JSON 数组或逗号分隔）——绕过宿主参数校验的路径（回放、直调）传字符串时按此归一化，不会按字符拆分（`'shell'` → `s,h,e,l,l` 那种）。
+
 ## 验收：restrict 生效的判据
 
 restrict 生效 ≠ visible 压到 2–3。判据（2026-12-10 真实会话实测定稿，替代旧的「visible=2–3」判据）：

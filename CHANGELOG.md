@@ -1,3 +1,11 @@
+## [0.5.14] - 2026-12-10
+
+### 修复：tool_permission 的 names/allow/deny 字符串入参按字符拆分
+
+- **病灶**：绕过宿主 `defineTool` 参数校验的路径（回放、直调、旧载荷、某些 transport 把数组序列化成字符串）传字符串 `names` 时，`targets.push(...args.names)` 按字符展开（`["shell"]` → s,h,e,l,l），精确名永远匹配不上，表现为「申请了工具但工具集不变」。宿主严格校验下字符串本会被拒（INVALID_ARGS），但插件不能假设所有调用都过校验。
+- **改法**：新增 `normalizeStringList()`——字符串先试 `JSON.parse`（最常见序列化形态），失败按逗号切；names/allow/deny 三处统一走它。数组入参行为不变。
+- **测试**：`tests/gate.test.mjs` 新增 6zs 块——JSON 字符串、逗号分隔字符串、policy 字符串 allow/deny 三形态，断言不出现单字符条目。
+
 ## [0.5.13] - 2026-12-10
 
 ### 文档：README 发布节补「发布前检查三条」——fetch 撞号检查入发布流程
