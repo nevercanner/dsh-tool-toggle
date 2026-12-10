@@ -1,3 +1,12 @@
+## [0.5.12] - 2026-12-10
+
+### 文档：验收判据从「visible=2–3」改为「restrict 生效」（真实会话实测定稿）
+
+- **病灶**：v0.5.4 起把「restrict 生效」的验收判据写成「visible 压到 2–3」，但本安装形态里 read/edit/todo_write/skill 不在 restrictableNames、ops_* 是 own-layer（绕过 restrict），自适应挑不到核心工具是**正确行为** —— 用 visible 绝对值当判据会把修好的会话误判成没修好。
+- **定稿判据（README「验收：restrict 生效的判据」节）**：① 继承工具（hidden 里的 web_search/weather/dsh_browser_*）被隐藏；② tool_permission on 一个继承工具后 visible +1、off 后 -1（全开时 on 是空操作，21→22 的 +1 才是 restrict 在工作的决定性证据）；③ own-layer 工具（ops_*）和 SELF_TOOLS 豁免 restrict 是预期行为，visible 地板 = own-layer 数 + 2；④ logger warn 不落盘是已知限制，验收以行为结果为准。
+- 同步记一笔：ops_* own-layer 工具的 token 想省得在 ops 层收窄，不是本插件能控的。
+>>>>>>> 65bb314 (docs: 验收判据从「visible=2–3」改为「restrict 生效」——真实会话实测定稿（README 新增验收节 + CHANGELOG 0.5.10）)
+<<<<<<< HEAD
 ## [0.5.11] - 2026-12-10
 
 ### 工具图（load-time 系统提示词段）：模型一加载就看到工具世界
@@ -8,6 +17,7 @@
 - 人用的常驻插件（提示词增强 `@lidaxi/prompt-enhance`、提问引导 `dsh-help-me-to-ask`）在图中标注「常驻开启、不归工具开关管」——
   两者只注册 webServer/UI、不注册模型工具，清理与开关天然碰不到它们；
 - 新增 `tests/graph.test.mjs` 17 项验收（全部通过）；`tool_permission action:"list"` 输出加一行指向工具图段的提示。
+=======
 
 ## [0.5.9] - 2026-12-10
 

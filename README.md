@@ -50,6 +50,15 @@ v0.2.0 起这层开关有了「每轮默认」语义：可以让某轮**临时**
 
 `names` 接受三种写法：精确工具名（`ops_grep`）、前缀（`dsh_browser_`、`agent_teams*`）、分组引用（`group:web`）。
 
+## 验收：restrict 生效的判据
+
+restrict 生效 ≠ visible 压到 2–3。判据（2026-12-10 真实会话实测定稿，替代旧的「visible=2–3」判据）：
+
+- **继承工具被隐藏**：tool_permission list 的 hidden 里能看到 web_search/weather/dsh_browser_* 这类继承工具 —— 它们被 restrict 挡在请求 schema 外。
+- **on/off 实时改变 visible**：对任一继承工具 on（本轮）→ visible +1、off → -1。这条比「全开 146 → 收窄后 3」更能证明 restrict 在工作：全开状态下 on 是空操作，只有 restrict 生效时 allow 集合才直接驱动可见性（实测 21 → 22）。
+- **own-layer 工具与 SELF_TOOLS 豁免是预期行为**：restrict 的语义是「过滤这个 scope 继承的东西，不过滤它自己注册的东西」。会话形态里 own-layer 工具（如 19 个 ops_*）天然绕过 restrict，visible 地板 = own-layer 数 + 2（自工具），不是 2–3。想收窄 own-layer 工具得在注册层（ops 层）做，不是本插件的事 —— 别把 visible 比 2–3 大当成「没压干净」。
+- **已知限制**：插件 ctx.logger 的 warn 输出不落盘（注入形态无持久 logger），pickBasicCore 挑不到时的 warn 原文不可查；验收以行为结果（allow 退回 SELF_TOOLS、继承工具被隐藏）为准，不以 warn 原文为准。
+
 ## 配置
 
 ```yaml
