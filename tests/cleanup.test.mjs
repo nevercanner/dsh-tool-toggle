@@ -69,7 +69,12 @@ function makeHost(options = {}) {
             if (options.schemasThrows) throw new Error('boom-schemas')
             return CATALOG
           },
-          view: () => ({ visible: new Map(), knownNames: new Set(CATALOG.map((t) => t.name)) }),
+          view: () => ({
+            visible: new Map(),
+            knownNames: new Set(CATALOG.map((t) => t.name)),
+            // X2：允许把 restrictableNames 收窄/清空，验证 SELF_TOOLS 豁免不被滤除逻辑覆盖
+            restrictableNames: options.restrictableNames ?? new Set(CATALOG.map((t) => t.name)),
+          }),
         },
       },
     }
@@ -562,6 +567,34 @@ function makeHost(options = {}) {
 
 // ── 汇总 ────────────────────────────────────────────────────────────
 const failed = results.filter((r) => !r.ok)
+// ── X2. compile() 后 SELF_TOOLS 恒在 allow（不被 restrictableNames 滤除）──
+//
+// 病灶（v0.5.16 及更早）：compile() 先 `for (const name of SELF_TOOLS) allow.add(name)`，
+// 之后又有一段「不在 restrictableNames 里就滤掉」的逻辑，把 SELF_TOOLS 一并滤除。
+// 后果：模型看不见 tool_permission/tool_toggle → 收窄后无法再打开任何工具，
+// 等于把自己锁在门外。
+//
+// 注入方式：makeHost 的 view() 对 agent.id==='x2' 返回「不含 SELF_TOOLS 的
+// restrictableNames」，其余 agent 不受影响（避免污染 B1/E2 等既有用例）。
+{
+  const host = makeHost({ log: logOf([{ turn: 1, name: 'ops_bash' }]) })
+  // 覆写宿主级 view：只对 x2 收窄 restrictableNames
+  const origView = host.ctx.tools.view
+  host.ctx.tools.view = (agent) => {
+    const v = origView(agent)
+    if (agent?.id === 'x2') {
+      return { ...v, restrictableNames: new Set(['ops_bash', 'read', 'workflow']) }
+    }
+    return v
+  }
+  const agent = host.ensureAgent('x2')
+  await host.emit('agent/created', { agent })
+  const allows = host.allows.get('x2') ?? []
+  check('X2-a compile() 后 tool_permission 仍在 allow（不被滤除）', allows.includes('tool_permission'), allows.join(','))
+  check('X2-b compile() 后 tool_toggle 仍在 allow（不被滤除）', allows.includes('tool_toggle'), allows.join(','))
+}
+
 for (const r of results) console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? ` — ${r.extra}` : ''}`)
 console.log(`\n${results.length - failed.length}/${results.length} 通过`)
+
 if (failed.length > 0) process.exitCode = 1

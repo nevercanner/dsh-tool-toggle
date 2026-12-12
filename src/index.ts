@@ -788,7 +788,12 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     // applyTo 吞掉后 allow 集合整体失效——连已知的 core/自工具一起看不到，
     // 用户「打开一个还没注册的工具」反而把整个收窄打回原形。全部按 restrictableNames 滤。
     if (restrictable) {
-      const dropped = [...allow].filter((name) => !restrictable.has(name))
+      // ⚠ 此段滤除不得作用于 SELF_TOOLS（v0.5.17 修复的可用性 bug）。
+      // SELF_TOOLS 是 own-layer 工具，天然不在 restrictableNames 里，旧实现把它们
+      // 当「本安装形态不存在」滤掉 → 模型看不见 tool_permission → 再也开不回来，
+      // 等于把自己锁在门外。新增滤除逻辑时先确认：它在 SELF_TOOLS 豁免之后运行吗？
+      // 它会覆盖前面的豁免吗？
+      const dropped = [...allow].filter((name) => !restrictable.has(name) && !SELF_TOOLS.includes(name))
       if (dropped.length > 0) {
         ctx.logger?.warn?.(`[dsh-tool-toggle] allow names not present in this install, dropped: ${dropped.join(', ')}`)
         for (const name of dropped) allow.delete(name)
