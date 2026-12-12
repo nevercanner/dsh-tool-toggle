@@ -594,6 +594,23 @@ const failed = results.filter((r) => !r.ok)
   check('X2-b compile() 后 tool_toggle 仍在 allow（不被滤除）', allows.includes('tool_toggle'), allows.join(','))
 }
 
+// ── X3. SELF_TOOLS 绕过 deny（forceDenied/expiryDenied 也不得删掉开关工具）──
+//
+// 病灶（v0.5.17 及更早）：compile() 前段保住了 SELF_TOOLS，但末尾的 deny 循环
+// 在它之后运行且不豁免 —— 只要 forceDenied/expiryDenied 含 tool_permission，
+// 开关工具就会在最后一步被删，模型再也开不回来。
+// 实测丢失点：turn22 seq3013->3027、turn26 seq3631->3807，中间均无 tp 调用。
+{
+  const host = makeHost({ log: logOf([{ turn: 1, name: 'ops_bash' }]) })
+  const agent = host.ensureAgent('x3')
+  await host.emit('agent/created', { agent })
+  // 显式 deny 掉开关工具：这是最容易触发「模型被锁在门外」的配置
+  await host.ctx.__tool.execute({ action: 'off', names: ['tool_permission', 'tool_toggle'], scope: 'session' }, { agent })
+  const allows = host.allows.get('x3') ?? []
+  check('X3-a deny 不含 effect 时 tool_permission 仍在 allow', allows.includes('tool_permission'), allows.join(','))
+  check('X3-b deny 不含 effect 时 tool_toggle 仍在 allow', allows.includes('tool_toggle'), allows.join(','))
+}
+
 for (const r of results) console.log(`${r.ok ? 'PASS' : 'FAIL'}  ${r.name}${r.extra ? ` — ${r.extra}` : ''}`)
 console.log(`\n${results.length - failed.length}/${results.length} 通过`)
 

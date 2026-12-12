@@ -1,6 +1,6 @@
 {
   "name": "@dsh-external/dsh-tool-toggle",
-"version": "0.5.17",
+"version": "0.5.18",
   "description": "DSH 会话内工具权限开关：每轮可指定默认允许/禁止哪些工具，临时打开的工具轮末自动回收，隐藏即从 schema 移除省 token",
   "type": "module",
   "main": "./lib/index.js",
@@ -41,6 +41,7 @@
     "cordis": ">=4.0.0-rc <5"
   },
   "scripts": {
+    "pretest": "node scripts/tsc.mjs -p tsconfig.json",
     "build": "npm run build:node && npm run build:client",
     "build:node": "node scripts/tsc.mjs -p tsconfig.json",
     "check": "node scripts/tsc.mjs -p tsconfig.json --noEmit",
