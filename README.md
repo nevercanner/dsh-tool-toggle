@@ -61,6 +61,24 @@ restrict 生效 ≠ visible 压到 2–3。判据（2026-12-10 真实会话实�
 - **own-layer 工具与 SELF_TOOLS 豁免是预期行为**：restrict 的语义是「过滤这个 scope 继承的东西，不过滤它自己注册的东西」。会话形态里 own-layer 工具（如 19 个 ops_*）天然绕过 restrict，visible 地板 = own-layer 数 + 2（自工具），不是 2–3。想收窄 own-layer 工具得在注册层（ops 层）做，不是本插件的事 —— 别把 visible 比 2–3 大当成「没压干净」。
 - **已知限制**：插件 ctx.logger 的 warn 输出不落盘（注入形态无持久 logger），pickBasicCore 挑不到时的 warn 原文不可查；验收以行为结果（allow 退回 SELF_TOOLS、继承工具被隐藏）为准，不以 warn 原文为准。
 
+## 设计取舍：稳定的工具集 > 激进裁剪
+
+**稳定的工具集同时省 schema token 和缓存；矛盾的根源不是「裁工具」，是「频繁改工具集」。**
+
+本插件用 `restrict({ allow })` 动态增删工具定义，而工具 schema 是系统提示前缀的一部分 —— 每次 `allow` 变化都会重建 restrict、改写前缀、让上一轮缓存的 token 全部作废。所以：
+
+- **不要**因为「某工具这轮没用到」就立刻装卸它。省下的几十到几百 schema token，抵不上一次前缀失效的损失。
+- **要**让工具集尽早收敛并在回合内保持稳定：会话级一次开好（`scope:"session"`）、高频工具进 `cleanup.protect`、`turnScoped:false` 停用轮末回收。
+- 极端的「全开不裁」同样不是最优 —— 那会回到 242k 前缀的老路。目标是**少变**，不是**不裁**。
+
+判断某次改动值不值得：只在你确认「被卸掉的工具在可预见的若干轮内都不会再用」时才让它改变 allow 集合。
+
+### 哪些工具不需要 `protect`
+
+- **own-layer 工具（`ops_*` / `dev_*` / 插件自己注册的工具）**：restrict 的语义只过滤「这个 scope **继承**的东西」，自己注册的工具天然绕过。把它们写进 `protect` 是冗余的（无害，但会让人误以为 own-layer 需要 protect 才能保留）。
+- **`tool_permission` / `tool_toggle`（SELF_TOOLS）**：永远放行，不需要 protect。
+- 真正值得 pin 的是**会被 cleanup 打分装卸的高频继承工具**，如 `nebula`、`plugin_manager`、`edit`、`read`。
+
 ## 配置
 
 ```yaml
