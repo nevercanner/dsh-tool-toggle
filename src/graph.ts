@@ -37,6 +37,8 @@ export interface ToolGraphOptions {
   humanPlugins: readonly string[]
   /** turnScoped：临时开关的回收口径 */
   turnScoped: boolean
+  /** PTC 平面说明：true 时明示「程序内绑定工具不受本插件控制」（原生会话里该平面为空集，说明无副作用） */
+  ptcNote?: boolean
 }
 
 /** 分组行：`group: a, b, c`（模式串原样展示——模型按它申请） */
@@ -75,6 +77,12 @@ export function renderToolGraph(o: ToolGraphOptions): string {
   }
   if (o.cleanup.protect.length > 0) {
     lines.push(`### 永不自动关闭（protect/pin）: ${o.cleanup.protect.join(', ')}`)
+    lines.push('')
+  }
+  if (o.ptcNote !== false) {
+    lines.push('### 程序绑定平面（PTC）')
+    lines.push('read/edit/pwsh 等核心工具在 PTC 形态会话里由程序在会话内绑定，**不进入 tools 服务**——不受本插件开关/清理控制，由该会话的程序定义决定。')
+    lines.push('本插件只管层注册工具（nebula、注入的插件工具等 inherited 注册）：它们可正常开关。')
     lines.push('')
   }
   lines.push('### 怎么申请工具')

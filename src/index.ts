@@ -128,6 +128,8 @@ export const Config = z.object({
    * false —— 临时操作等同会话级操作，直到手动 reset。
    */
   turnScoped: z.boolean().default(true),
+  /** PTC 会话感知：auto=自动判定（restrictable 与核心候选交集空且 known 非空），on=强制按 PTC 报告，off=关闭 */
+  ptcAware: z.string().default('auto'),
   /**
    * 诊断埋点（阶段一）：把每一步真正进入请求的工具定义与调用情况按行写 JSONL，
    * 先把「30k 里到底谁在涨」量化出来，再谈怎么关。
@@ -259,6 +261,7 @@ export interface PluginConfig {
   defaultAllow: string[]
   defaultDeny: string[]
   turnScoped: boolean
+  ptcAware: string
   diagnostics: { enabled: boolean; path: string }
   cleanup: {
     enabled: boolean
@@ -815,9 +818,26 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     if (corePresent.length > 0) return corePresent
     const picked = pickBasicCore(restrictable)
     if (picked.length === 0) {
-      ctx.logger?.warn?.('[dsh-tool-toggle] 本安装形态没有可自动放行的基础工具（read/edit/pwsh/ops_ 等），默认核心集只保留 SELF_TOOLS；请用 tool_toggle 打开所需分组')
+      ctx.logger?.warn?.(isPtcSession(agentId)
+        ? '[dsh-tool-toggle] 本会话为 PTC 形态：read/edit/pwsh 等程序内绑定工具不进入 tools 服务，本插件只管层注册工具（如 nebula、注入的插件工具）；核心集只保留 SELF_TOOLS'
+        : '[dsh-tool-toggle] 本安装形态没有可自动放行的基础工具（read/edit/pwsh/ops_ 等），默认核心集只保留 SELF_TOOLS；请用 tool_toggle 打开所需分组')
     }
     return picked
+  }
+
+  /**
+   * PTC 会话判定（ptcAware=auto）：restrictable 与核心候选交集为空且 known 非空 →
+   * 工具挂在 tools 服务之外（PTC 程序绑定平面），toggle 只能诚实报告而不是假装能管。
+   * 原生会话的 restrictable 必含核心候选（宿主把 read/edit 注册在 global 层），不会误判。
+   */
+  const isPtcSession = (agentId: string): boolean => {
+    if (config.ptcAware === 'off') return false
+    if (config.ptcAware === 'on') return true
+    const agent = ctx.agents?.get?.(agentId)
+    if (!agent) return false
+    const restrictable = restrictableNamesOf(ctx, agent)
+    if (restrictable && CORE_CANDIDATES.some((name) => restrictable.has(name))) return false
+    return knownOf(agentId).size > 0
   }
 
   const compile = (agentId: string, state: AgentState): string[] => {
@@ -1497,6 +1517,8 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
           visible: { type: 'array', items: { type: 'string' } },
           hidden: { type: 'array', items: { type: 'string' } },
           groups: { type: 'array', items: { type: 'string' } },
+          /** PTC 会话标记：程序内绑定工具不受本插件控制 */
+          ptc: { type: 'boolean' },
           /** 本轮被清理强制卸载的工具（面板据此显示为关闭，不是「面板开着、实际没注入」） */
           released: { type: 'array', items: { type: 'string' } },
           /** 本轮被 expiry（调用级临时令牌）禁止的工具：与 released 分开报，两者触发点不同 */
@@ -1584,6 +1606,8 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
           turn?: { number: number; opened: string[]; closed: string[]; scoped: boolean }
           policy?: { allow: string[]; deny: string[]; sessionOpened: string[]; sessionClosed: string[] }
           note?: string
+          /** PTC 会话标记（restrictable 与核心候选交集空且 known 非空） */
+          ptc?: boolean
         },
       ) => [
         {
@@ -1598,7 +1622,9 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
               ? ''
               : `第 ${value.turn.number} 轮已结束 · 本轮临时打开[${value.turn.opened.join(', ') || '(无)'}] 本轮临时禁止[${value.turn.closed.join(', ') || '(无)'}] · 每轮回收=${value.turn.scoped ? 'on' : 'off'}`,
             `groups: ${value.groups.join(', ')}`,
-            '（工具图：有哪些工具/依赖/怎么申请/关闭规则，见系统提示词中的「## 工具图」段）',
+            value.ptc
+              ? '（PTC 会话：read/edit/pwsh 等程序内绑定工具不进入 tools 服务、不受本插件控制；层注册工具如 nebula 可正常开关——怎么开见下方语法；工具图结构见系统提示词）'
+              : '（工具图：有哪些工具/依赖/怎么申请/关闭规则，见系统提示词中的「## 工具图」段）',
             value.gate === undefined
               ? ''
               : [
@@ -1688,9 +1714,11 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       const visible = view ? [...view].filter((n) => n !== 'run_code').sort() : []
       const hidden = known.filter((n) => !visible.includes(n) && n !== 'run_code')
       const gate = gateConfig.showInUi ? statusOf(agentId) : undefined
+      const ptc = isPtcSession(agentId)
       return {
         visible,
         hidden,
+        ptc,
         groups: Object.keys(config.groups),
         /** 本轮被清理强制卸载的工具（面板据此显示为关闭，不是「面板开着、实际没注入」） */
         released: [...state.forceDenied].sort(),
@@ -1710,7 +1738,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
           sessionClosed: [...state.denied].sort(),
         },
         ...(gate === undefined ? {} : { gate }),
-        note: `core=${config.coreTools.length} · 本轮 开${state.turnExtra.size}/关${state.turnDenied.size} · 会话 开${state.extra.size}/关${state.denied.size} · policy 允${state.policyAllow.size}/禁${state.policyDeny.size}${
+        note: `core=${config.coreTools.length} · 本轮 开${state.turnExtra.size}/关${state.turnDenied.size} · 会话 开${state.extra.size}/关${state.denied.size} · policy 允${state.policyAllow.size}/禁${state.policyDeny.size}${ptc ? ' · PTC 会话：程序内绑定工具不受本插件控制' : ''}${
           gate === undefined
             ? ''
             : ` · gate=${gate.enabled ? 'on' : 'off'} 处理中=${gate.current ? 1 : 0} 排队=${gate.length}/${gate.limit}`
@@ -1727,6 +1755,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     try {
       const section = renderToolGraph({
         groups: config.groups,
+        ptcNote: true,
         selfTools: SELF_TOOLS,
         coreTools: config.coreTools,
         cleanup: {
