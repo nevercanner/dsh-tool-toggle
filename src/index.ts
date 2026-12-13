@@ -826,22 +826,23 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
   }
 
   /**
-   * PTC 会话判定（ptcAware=auto）：存在「可见但既不在 known（restrictable ∪ own）里」的工具
-   * → 该工具由程序在会话内绑定（PTC 平面），不进入 tools 服务。
-   * 原生会话 visible ⊆ known 恒成立（宿主构造保证），零误判。
-   * 2026-12-14 修正：v0.5.20 用「restrictable ∩ CORE_CANDIDATES = ∅」判定，实测失效——
-   * 宿主即便在 PTC 会话也把 read/edit/todo_write/skill 注册在 global 层（restrictable 含核心候选），
-   * 判定返回 false、note 不带 PTC 标记。改用 visible ⊄ known 这个拓扑无关判据。
+   * PTC 会话判定（ptcAware=auto）：存在「可见但不在 restrictable（继承注册层）里」的工具
+   * → 该工具由程序在会话内绑定（PTC 平面），toggle 管不到，只能诚实报告。
+   * 原生会话 visible ⊆ restrictable 恒成立（注册都在继承层）→ 零误判。
+   * 2026-12-14 二次修正：v0.5.20 用「restrictable ∩ CORE_CANDIDATES = ∅」——实测失效，
+   * 宿主在 PTC 会话也把 read/edit/todo_write/skill 注册在 global 层；v0.5.21 用 known
+   * （restrictable ∪ own）且 names() 缺失时退化成 visible 自比——恒不命中。
+   * 正确判据：visible ⊄ restrictable（只查继承层，不用 own 兜底）。
    */
   const isPtcSession = (agentId: string): boolean => {
     if (config.ptcAware === 'off') return false
     if (config.ptcAware === 'on') return true
     const agent = ctx.agents?.get?.(agentId)
     if (!agent) return false
-    const known = knownOf(agentId)
-    if (known.size === 0) return false
+    const restrictable = restrictableNamesOf(ctx, agent)
+    if (!restrictable) return false
     const visible = visibleNamesOf(ctx, agent)
-    return [...visible].some((name) => name !== 'run_code' && !known.has(name))
+    return [...visible].some((name) => name !== 'run_code' && !restrictable.has(name))
   }
 
   const compile = (agentId: string, state: AgentState): string[] => {
