@@ -826,18 +826,22 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
   }
 
   /**
-   * PTC 会话判定（ptcAware=auto）：restrictable 与核心候选交集为空且 known 非空 →
-   * 工具挂在 tools 服务之外（PTC 程序绑定平面），toggle 只能诚实报告而不是假装能管。
-   * 原生会话的 restrictable 必含核心候选（宿主把 read/edit 注册在 global 层），不会误判。
+   * PTC 会话判定（ptcAware=auto）：存在「可见但既不在 known（restrictable ∪ own）里」的工具
+   * → 该工具由程序在会话内绑定（PTC 平面），不进入 tools 服务。
+   * 原生会话 visible ⊆ known 恒成立（宿主构造保证），零误判。
+   * 2026-12-14 修正：v0.5.20 用「restrictable ∩ CORE_CANDIDATES = ∅」判定，实测失效——
+   * 宿主即便在 PTC 会话也把 read/edit/todo_write/skill 注册在 global 层（restrictable 含核心候选），
+   * 判定返回 false、note 不带 PTC 标记。改用 visible ⊄ known 这个拓扑无关判据。
    */
   const isPtcSession = (agentId: string): boolean => {
     if (config.ptcAware === 'off') return false
     if (config.ptcAware === 'on') return true
     const agent = ctx.agents?.get?.(agentId)
     if (!agent) return false
-    const restrictable = restrictableNamesOf(ctx, agent)
-    if (restrictable && CORE_CANDIDATES.some((name) => restrictable.has(name))) return false
-    return knownOf(agentId).size > 0
+    const known = knownOf(agentId)
+    if (known.size === 0) return false
+    const visible = visibleNamesOf(ctx, agent)
+    return [...visible].some((name) => name !== 'run_code' && !known.has(name))
   }
 
   const compile = (agentId: string, state: AgentState): string[] => {
