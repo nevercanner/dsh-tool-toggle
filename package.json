@@ -57,5 +57,10 @@
   "devDependencies": {
     "@types/node": "^26.6.11",
     "tsdown": "^0.21"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
   }
 }
