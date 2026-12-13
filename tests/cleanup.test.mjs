@@ -69,12 +69,13 @@ function makeHost(options = {}) {
             if (options.schemasThrows) throw new Error('boom-schemas')
             return CATALOG
           },
-          view: () => ({
-            visible: new Map(),
-            knownNames: new Set(CATALOG.map((t) => t.name)),
-            // X2：允许把 restrictableNames 收窄/清空，验证 SELF_TOOLS 豁免不被滤除逻辑覆盖
-            restrictableNames: options.restrictableNames ?? new Set(CATALOG.map((t) => t.name)),
+          // 0.3.0：view() 被 names()/visible() 取代；known/restrictable 语义保持不变
+          names: () => ({
+            known: new Set(CATALOG.map((t) => t.name)),
+            // X2：允许把 restrictable 收窄/清空，验证 SELF_TOOLS 豁免不被滤除逻辑覆盖
+            restrictable: options.restrictableNames ?? new Set(CATALOG.map((t) => t.name)),
           }),
+          visible: () => new Map(),
         },
       },
     }
@@ -85,7 +86,8 @@ function makeHost(options = {}) {
     logger: { info: (m) => infos.push(String(m)), warn: (m) => warns.push(String(m)) },
     tools: {
       restrict: () => () => {},
-      view: () => ({ visible: new Map(), knownNames: new Set(CATALOG.map((t) => t.name)) }),
+      names: () => ({ known: new Set(CATALOG.map((t) => t.name)), restrictable: new Set([...CORE, ...CATALOG.map((t) => t.name)]) }),
+      visible: () => new Map(),
       schemas: () => CATALOG,
       register: (def) => {
         ctx.__tool = def
@@ -349,9 +351,9 @@ function makeHost(options = {}) {
     const agent = host.ensureAgent('f1')
     const fixtureNames = new Set(FIXTURE_TOOLS.map((t) => t.name))
     agent.ctx.tools.schemas = () => FIXTURE_TOOLS
-    agent.ctx.tools.view = () => ({ visible: new Map(), knownNames: fixtureNames })
+    agent.ctx.tools.names = () => ({ known: fixtureNames, restrictable: fixtureNames })
     host.ctx.tools.schemas = () => FIXTURE_TOOLS
-    host.ctx.tools.view = () => ({ visible: new Map(), knownNames: fixtureNames })
+    host.ctx.tools.names = () => ({ known: fixtureNames, restrictable: fixtureNames })
     await host.emit('agent/created', { agent: host.ensureAgent('f1') })
     for (let turn = 1; turn <= 5; turn += 1) {
       await host.emit('agent/pre-step', { agent: host.ensureAgent('f1'), turn, step: 1, query: '' })
@@ -579,13 +581,13 @@ const failed = results.filter((r) => !r.ok)
 {
   const host = makeHost({ log: logOf([{ turn: 1, name: 'ops_bash' }]) })
   // 覆写宿主级 view：只对 x2 收窄 restrictableNames
-  const origView = host.ctx.tools.view
-  host.ctx.tools.view = (agent) => {
-    const v = origView(agent)
+  const origNames = host.ctx.tools.names
+  host.ctx.tools.names = (agent) => {
+    const n = origNames(agent)
     if (agent?.id === 'x2') {
-      return { ...v, restrictableNames: new Set(['ops_bash', 'read', 'workflow']) }
+      return { ...n, restrictable: new Set(['ops_bash', 'read', 'workflow']) }
     }
-    return v
+    return n
   }
   const agent = host.ensureAgent('x2')
   await host.emit('agent/created', { agent })

@@ -285,12 +285,77 @@ type ToolExec = {
   agent?: { id: string; ctx: Context }
 }
 
+/**
+ * 工具服务的观测面。
+ *
+ * DSH 0.3.0 移除了 `ctx.tools.view()`（v0.5.19 之前的 toggle 靠它取
+ * `visible` / `knownNames` / `restrictableNames`，升级后调用即抛
+ * `TypeError: ctx.tools.view is not a function`，一路冒泡成
+ * `gateway/internal. failed to create session`，前端把会话判为不可用）。
+ *
+ * 0.3.0 的替代面是 `visible(scope?)` 与 `names(scope?)`：
+ *  - `visible(scope)` → Map<name, candidate>，即该 agent 当前**实际可见**的工具
+ *  - `names(scope)`  → `{ restrictable, known }`
+ *      · `restrictable`：该 agent 从全局/祖先层**继承**、可以被 restrict() 命名的工具
+ *      · `known`：`restrictable` ∪ 该 agent 自身注册（own 层），即工具全表
+ * `restrict({allow})` 只接受 `restrictable` 里的名字（否则抛 unknown inherited tool），
+ * 所以 compile() 的滤除必须用 `restrictable`，诊断展示才用 `known`。
+ *
+ * 两个方法都标可选：注入器允许同一份插件跑在更老的宿主上，缺哪个就退化为空集，
+ * 不能让观测失败连带把工具收窄整个打掉。
+ */
+type ToolVisibilityNames = { known: Set<string>; restrictable: Set<string> }
+
 type ToolsService = {
   restrict(filter: { allow?: string[]; deny?: string[] }): () => void
-  view(scope: unknown): { visible: Map<string, unknown>; knownNames: Set<string> }
+  /** 0.3.0+：该 scope 实际可见的工具（name -> candidate） */
+  visible?(scope?: unknown): Map<string, unknown>
+  /** 0.3.0+：该 scope 的工具名全表与可 restrict 子集 */
+  names?(scope?: unknown): ToolVisibilityNames
   /** 模型可见的工具定义投影（name + description + parameters），用于诊断估算 */
-  schemas(scope: unknown): Array<{ name: string; description?: unknown; parameters?: unknown }>
+  schemas?(scope: unknown): Array<{ name: string; description?: unknown; parameters?: unknown }>
   register(def: unknown): () => void
+}
+
+/** 该 agent 可见工具名（0.3.0 的 visible()；缺失时退回 names().known，再缺失返回空集） */
+const visibleNamesOf = (ctx: AppContext, agent: unknown): Set<string> => {
+  const tools = ctx.tools
+  if (!tools) return new Set()
+  try {
+    const map = tools.visible?.(agent)
+    if (map instanceof Map) return new Set(map.keys())
+    const names = tools.names?.(agent)
+    if (names?.known) return new Set(names.known)
+  } catch {
+    /* 观测失败不影响收窄 */
+  }
+  return new Set()
+}
+
+/** 该 agent 的工具全表（可被 restrict 命名的名字 + 自身注册） */
+const knownNamesOf = (ctx: AppContext, agent: unknown): Set<string> => {
+  const tools = ctx.tools
+  if (!tools) return new Set()
+  try {
+    const names = tools.names?.(agent)
+    if (names?.known) return new Set(names.known)
+  } catch {
+    /* 同上 */
+  }
+  return visibleNamesOf(ctx, agent)
+}
+
+/** 该 agent 可被 restrict({allow}) 命名的继承工具名 */
+const restrictableNamesOf = (ctx: AppContext, agent: unknown): Set<string> | undefined => {
+  const tools = ctx.tools
+  if (!tools) return undefined
+  try {
+    const names = tools.names?.(agent)
+    if (names?.restrictable) return new Set(names.restrictable)
+  } catch {
+    /* 同上 */
+  }
+  return undefined
 }
 
 type AppContext = Context & {
@@ -679,12 +744,16 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
 
   // 对外暴露：面板/其他插件读 `ctx.get('groupGate')`
   if (typeof (ctx as unknown as { provide?: unknown }).provide === 'function') {
-    ;(ctx as unknown as { provide: (name: string, value: unknown) => () => void }).provide('groupGate', {
-      status: (agentId: string) => statusOf(agentId),
-      enqueue,
-      limit: () => gateConfig.limit,
-      enabled: () => gateConfig.enabled,
-    })
+    const provideFn = (ctx as unknown as { provide: (name: string, value: unknown) => () => void }).provide
+    ;(ctx as unknown as { effect: (fn: () => () => void, label?: string) => void }).effect(
+      () => provideFn('groupGate', {
+        status: (agentId: string) => statusOf(agentId),
+        enqueue,
+        limit: () => gateConfig.limit,
+        enabled: () => gateConfig.enabled,
+      }),
+      'dsh-tool-toggle: groupGate service',
+    )
   }
 
   /** 解析 group 名 -> 工具名列表（把模式展开成 knownNames 里实际存在的名字） */
@@ -692,7 +761,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     const patterns = config.groups[group]
     if (!patterns) return []
     const agent = ctx.agents?.get?.(agentId)
-    const known = agent ? ctx.tools.view(agent).knownNames : new Set<string>()
+    const known = agent ? knownNamesOf(ctx, agent) : new Set<string>()
     const out: string[] = []
     for (const name of known) {
       if (patterns.some((p) => matchesTool(name, p))) out.push(name)
@@ -702,7 +771,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
 
   const knownOf = (agentId: string): Set<string> => {
     const agent = ctx.agents?.get?.(agentId)
-    return agent ? ctx.tools.view(agent).knownNames : new Set<string>()
+    return agent ? knownNamesOf(ctx, agent) : new Set<string>()
   }
 
   /**
@@ -735,11 +804,10 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
    * 显式 coreTools 完全尊重；否则按 CORE_CANDIDATES 交集 → pickBasicCore 自适应。
    */
   const pickCore = (agentId: string): string[] => {
-    const agentForView = ctx.agents?.get?.(agentId)
-    const restrictableView = agentForView
-      ? (ctx.tools?.view?.(agentForView) as unknown as { restrictableNames?: Set<string> })
+    const restrictableView = ctx.agents?.get?.(agentId)
+    const restrictable: Set<string> | undefined = restrictableView
+      ? restrictableNamesOf(ctx, restrictableView)
       : undefined
-    const restrictable: Set<string> | undefined = restrictableView?.restrictableNames
     const configuredCore = config.coreTools ?? []
     if (configuredCore.length > 0) return configuredCore
     if (!restrictable) return [...CORE_CANDIDATES]
@@ -757,10 +825,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     // 本安装形态实际可以 restrict 的全局工具名（用于滤掉配置里不存在的 core 名字）
     const restrictable = (() => {
       const agentForView = ctx.agents?.get?.(agentId)
-      const view = agentForView
-        ? (ctx.tools?.view?.(agentForView) as unknown as { restrictableNames?: Set<string> })
-        : undefined
-      return view?.restrictableNames
+      return agentForView ? restrictableNamesOf(ctx, agentForView) : undefined
     })()
     const allow = new Set<string>()
     for (const name of pickCore(agentId)) allow.add(name)
@@ -1617,9 +1682,10 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       }
 
       const agent = ctx.agents?.get?.(agentId)
-      const view = agent ? ctx.tools.view(agent) : undefined
-      const known = view ? [...view.knownNames].sort() : []
-      const visible = view ? [...view.visible.keys()].filter((n) => n !== 'run_code').sort() : []
+      const view = agent ? visibleNamesOf(ctx, agent) : undefined
+      const knownSet = agent ? knownNamesOf(ctx, agent) : new Set<string>()
+      const known = [...knownSet].sort()
+      const visible = view ? [...view].filter((n) => n !== 'run_code').sort() : []
       const hidden = known.filter((n) => !visible.includes(n) && n !== 'run_code')
       const gate = gateConfig.showInUi ? statusOf(agentId) : undefined
       return {

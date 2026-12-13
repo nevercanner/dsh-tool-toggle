@@ -309,7 +309,8 @@ function makeHost(gateConfig) {
         for (const name of filter.allow ?? []) if (!known.has(name)) throw new Error('names unknown global tools')
         return () => {}
       },
-      view: () => ({ visible: new Map(), knownNames: known, restrictableNames: known }),
+      names: () => ({ known, restrictable: known }),
+      visible: () => new Map(),
       schemas: () => [],
       register: () => () => {},
     },

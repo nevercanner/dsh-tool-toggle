@@ -39,11 +39,11 @@ function makeHost({ diagnostics }) {
           if (agentCtx.allow && !agentCtx.allow.has(tool.name)) continue
           visible.set(tool.name, tool)
         }
-        return { visible, knownNames: new Set(tools.map((tool) => tool.name)) }
+        return { visible, names: { known: new Set(tools.map((tool) => tool.name)), restrictable: new Set(tools.map((tool) => tool.name)) } }
       },
       schemas(scope) {
         void scope
-        const visible = agentCtx.tools.view().visible
+        const visible = agentCtx.tools.visible()
         return [...visible.values()].map((tool) => ({
           name: tool.name,
           description: tool.description,

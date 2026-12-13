@@ -63,6 +63,7 @@ function makeHost() {
       handlers.set(type, list)
       return () => {}
     },
+    effect: (fn) => fn(),
     provide(name, value) {
       provided.set(name, value)
       return () => {}
@@ -79,10 +80,14 @@ function makeHost() {
         return () => { known.delete(definition.name) }
       },
       schemas: () => [...known].map((name) => ({ name, description: `${name} tool` })),
-      view(agent) {
+      visible(agent) {
+        const allow = new Set(allows.get(agent.id) ?? [])
+        return new Map([...known].filter((name) => allow.has(name)).map((name) => [name, { name }]))
+      },
+      names(agent) {
         const allow = new Set(allows.get(agent.id) ?? [])
         const visible = new Map([...known].filter((name) => allow.has(name)).map((name) => [name, { name }]))
-        return { knownNames: new Set(known), visible, registrations: visible, restrictableNames: new Set(known) }
+        return { known: new Set(known), restrictable: new Set(known), visible, registrations: visible }
       },
     },
   }
@@ -123,8 +128,8 @@ function makeHost() {
   const missing = batch.filter((name) => !allowA.includes(name))
   check('H1 会话中途接入 43 个工具：一次冲刷后 compile().allow 含全部 43 个', missing.length === 0, `missing=${missing.slice(0, 3).join(',')}`)
 
-  const visible = host.ctx.tools.view(host.agents.get('a')).visible
-  check('H2 接入后 view(agent).visible 包含新工具（不再是旧 allow 快照滤掉）', batch.every((name) => visible.has(name)), `visible=${visible.size}`)
+  const visible = host.ctx.tools.visible(host.agents.get('a'))
+  check('H2 接入后 visible(agent) 包含新工具（不再是旧 allow 快照滤掉）', batch.every((name) => visible.has(name)), `visible=${visible.size}`)
 
   const flushes = (after.flushes ?? 0) - (before.flushes ?? 0)
   const viewCalls = (after.viewCalls ?? 0) - (before.viewCalls ?? 0)

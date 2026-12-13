@@ -37,8 +37,11 @@ function makeHost({ schemasThrows = false } = {}) {
       restrict() {
         return () => {}
       },
-      view() {
-        return { visible: new Map(definitions.map((d) => [d.name, d])), knownNames: new Set(['read', 'ops_bash']) }
+      visible() {
+        return new Map(definitions.map((d) => [d.name, d]))
+      },
+      names() {
+        return { known: new Set(['read', 'ops_bash']), restrictable: new Set(['read', 'ops_bash']) }
       },
       schemas() {
         stats.schemaCalls += 1

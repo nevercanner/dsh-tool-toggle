@@ -79,6 +79,14 @@ restrict 生效 ≠ visible 压到 2–3。判据（2026-12-10 真实会话实�
 - **`tool_permission` / `tool_toggle`（SELF_TOOLS）**：永远放行，不需要 protect。
 - 真正值得 pin 的是**会被 cleanup 打分装卸的高频继承工具**，如 `nebula`、`plugin_manager`、`edit`、`read`。
 
+### SELF_TOOLS 是逃生舱：不可被 `off`
+
+`tool_permission` / `tool_toggle` 不会被任何路径从 allow 里删掉 —— 包括显式 `action:"off"`。这不是 bug，是设计：
+
+- 关掉开关工具等于把模型锁在收窄后的集合里，**再也开不回来**。`compile()` 的三道关卡（core 自适应、restrictableNames 滤除、deny 循环）都对它们豁免。
+- 所以要收窄它们**能操作的范围**，用 `policyDeny` 控制它们能开关哪些工具，而不是关掉工具本身。
+- 如果你 `off` 了发现没关掉，这是预期行为。
+
 ## 配置
 
 ```yaml
