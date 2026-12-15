@@ -99,6 +99,39 @@ function makeHost(log) {
   check('E3 词面命中 → 保留（explicit 保护不依赖 expiry）', allow.includes('flying_tool'), allow.join(','))
 }
 
+// ── E3. 回归钉：expiry 判留 + cleanup 词面分低 → 绝不被卸（全栈跑完仍在 allow）──
+{
+  // call turn 5 未回；cleanup turn 6（词面无关、分低）；expiry 队列仍 active。
+  // 两条管线都跑完后工具必须仍在 allow —— 「expiry 判留、cleanup 判卸」不得发生。
+  const log = [
+    { type: 'tool/call', seq: 1, data: { turn: 5, step: 1, callId: 'c-e3', name: 'flying_tool', arguments: '{}' } },
+  ]
+  const host = makeHost(log)
+  await host.emit('agent/created', { agent: host.agent })
+  await host.emit('agent/pre-step', { agent: host.agent, turn: 6, step: 1, messages: [] })
+  const allow = host.allows.get('e1') ?? []
+  check('E3 expiry 判留 + cleanup 分低 → 仍在 allow（回归钉：口径不一致不发生）', allow.includes('flying_tool'), allow.join(','))
+  const listed = await host.ctx.__tool.execute({ action: 'list' }, { agent: host.agent })
+  // call 在 turn 5、判定 turn 6：6-5=1 < stableTurns 2 → 仍在驻留窗口，expiring（= expiryDenied）尚未报出是正确口径
+  check('E3b 两条管线一致：released 不含（inflight 保护）且仍在驻留窗口', !(listed.released ?? []).includes('flying_tool') && !(listed.expiring ?? []).includes('flying_tool'), JSON.stringify(listed.released))
+}
+
+// ── E4. 两套「在用」口径对同一 callId 判定一致（turn 差 ≤1）──────────
+{
+  // call turn 6 未回；cleanup turn 7：history pending（窗口内）与 expiry 队列 active 同源 callId。
+  // 两条口径都判「在用」→ 工具保留、reason=inflight（不是 score）。
+  const log = [
+    { type: 'tool/call', seq: 1, data: { turn: 6, step: 1, callId: 'c-e4', name: 'flying_tool', arguments: '{}' } },
+  ]
+  const host = makeHost(log)
+  await host.emit('agent/created', { agent: host.agent })
+  await host.emit('agent/pre-step', { agent: host.agent, turn: 7, step: 1, messages: [] })
+  const allow = host.allows.get('e1') ?? []
+  check('E4 同一 callId 两套口径一致判在用 → 保留', allow.includes('flying_tool'), allow.join(','))
+  const listed = await host.ctx.__tool.execute({ action: 'list' }, { agent: host.agent })
+  check('E4b 两套口径同源：turn 差 1 仍在窗口，released 不含（一致判在用）', !(listed.released ?? []).includes('flying_tool'), JSON.stringify(listed.released))
+}
+
 for (const r of results) console.log((r.ok ? 'PASS  ' : 'FAIL  ') + r.name + (r.extra ? ' — ' + r.extra : ''))
 const failed = results.filter((r) => !r.ok)
 console.log('\n' + (results.length - failed.length) + '/' + results.length + ' 通过')

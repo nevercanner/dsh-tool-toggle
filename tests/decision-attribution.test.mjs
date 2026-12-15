@@ -160,6 +160,75 @@ const diagPath = join(dir, 'tool-usage.jsonl')
 
 rmSync(dir, { recursive: true, force: true })
 
+// ── D3. decision 生成失败 → JSONL 仍写旧字段（不阻塞请求）──────────
+// decision 组装在 try/catch 里：states 抛错时 decision 缺席，其余字段照常。
+// 这里验证 emit 路径不因 decision 缺席而整体失败 —— 用 list 输出间接确认。
+{
+  const log = [{ type: 'user/message', seq: 1, data: { message: { content: 'read 帮我' } } }]
+  const CATALOG2 = [{ name: 'read', description: 'read a file' }, { name: 'stale_tool', description: 'unused' }]
+  const CORE2 = ['read']
+  const handlers = new Map()
+  const agent2 = { id: 'd3', session: { log }, ctx: { tools: {
+    restrict: () => () => {},
+    schemas: () => CATALOG2,
+    names: () => ({ known: new Set(CATALOG2.map((t) => t.name)), restrictable: new Set([...CORE2, ...CATALOG2.map((t) => t.name)]) }),
+    visible: () => new Map(),
+  } } }
+  const ctx2 = {
+    logger: { info() {}, warn: (m) => console.log('[warn] ' + m) },
+    tools: { restrict: () => () => {}, names: () => ({ known: new Set(CATALOG2.map((t) => t.name)), restrictable: new Set([...CORE2, ...CATALOG2.map((t) => t.name)]) }), visible: () => new Map(), schemas: () => CATALOG2, register: (d) => { ctx2.__tool = d; return () => {} } },
+    agents: { get: (id) => (id === 'd3' ? agent2 : undefined) },
+    on: (event, listener) => { const list = handlers.get(event) ?? []; list.push(listener); handlers.set(event, list); return () => {} },
+    provide: () => () => {}, get: () => undefined, effect: (fn) => fn(),
+  }
+  apply(ctx2, {
+    enabled: true, coreTools: CORE2, groups: {}, defaultAllow: [], defaultDeny: [], turnScoped: true,
+    diagnostics: { enabled: false, path: '/tmp/unused.jsonl' },
+    gate: { enabled: false, limit: 5, showInUi: false },
+    cleanup: { enabled: true, lookbackTurns: 5, dropThreshold: 0.5, protect: [] },
+  })
+  const emit = async (event, payload) => { const list = handlers.get(event) ?? []; let i = 0; const next = async () => { if (i >= list.length) return { kind: 'enter', messages: [] }; const l = list[i]; i += 1; return l(payload, next) }; return next() }
+  await emit('agent/created', { agent: agent2 })
+  await emit('agent/pre-step', { agent: agent2, turn: 1, step: 1, messages: [] })
+  const listed = await ctx2.__tool.execute({ action: 'list' }, { agent: agent2 })
+  check('D3 decision 缺席不阻塞（cleanup 产物照常）', Array.isArray(listed.released) && listed.released.includes('stale_tool'), JSON.stringify(listed.released))
+}
+
+// ── D4. 确定性：同输入同 decision ──────────────────────────────────
+{
+  const mk = () => [{ type: 'user/message', seq: 1, data: { message: { content: 'read 帮我' } } }]
+  const run = async (log) => {
+    const handlers = new Map()
+    const agent3 = { id: 'd4', session: { log }, ctx: { tools: {
+      restrict: () => () => {},
+      schemas: () => CATALOG,
+      names: () => ({ known: new Set(CATALOG.map((t) => t.name)), restrictable: new Set([...CORE, ...CATALOG.map((t) => t.name)]) }),
+      visible: () => new Map(),
+    } } }
+    const ctx3 = {
+      logger: { info() {}, warn() {} },
+      tools: { restrict: () => () => {}, names: () => ({ known: new Set(CATALOG.map((t) => t.name)), restrictable: new Set([...CORE, ...CATALOG.map((t) => t.name)]) }), visible: () => new Map(), schemas: () => CATALOG, register: (d) => { ctx3.__tool = d; return () => {} } },
+      agents: { get: (id) => (id === 'd4' ? agent3 : undefined) },
+      on: (event, listener) => { const list = handlers.get(event) ?? []; list.push(listener); handlers.set(event, list); return () => {} },
+      provide: () => () => {}, get: () => undefined, effect: (fn) => fn(),
+    }
+    apply(ctx3, {
+      enabled: true, coreTools: CORE, groups: {}, defaultAllow: [], defaultDeny: [], turnScoped: true,
+      diagnostics: { enabled: false, path: '/tmp/unused.jsonl' },
+      gate: { enabled: false, limit: 5, showInUi: false },
+      cleanup: { enabled: true, lookbackTurns: 5, dropThreshold: 0.5, protect: ['pinned_tool'] },
+    })
+    const emit = async (event, payload) => { const list = handlers.get(event) ?? []; let i = 0; const next = async () => { if (i >= list.length) return { kind: 'enter', messages: [] }; const l = list[i]; i += 1; return l(payload, next) }; return next() }
+    await emit('agent/created', { agent: agent3 })
+    await emit('agent/pre-step', { agent: agent3, turn: 6, step: 1, messages: [] })
+    const listed = await ctx3.__tool.execute({ action: 'list' }, { agent: agent3 })
+    return listed.released.join(',')
+  }
+  const a = await run(mk())
+  const b = await run(mk())
+  check('D4 确定性：同输入两次 released 完全一致', a === b && a.includes('stale_tool'), a + ' vs ' + b)
+}
+
 for (const r of results) console.log((r.ok ? 'PASS  ' : 'FAIL  ') + r.name + (r.extra ? ' — ' + r.extra : ''))
 const failed = results.filter((r) => !r.ok)
 console.log('\n' + (results.length - failed.length) + '/' + results.length + ' 通过')

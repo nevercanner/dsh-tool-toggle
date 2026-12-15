@@ -60,6 +60,8 @@ function classifyChars(text: string): [number, number] {
  */
 export function estimateTokens(value: unknown): number {
   if (value === undefined || value === null) return 0
-  const [cjk, other] = classifyChars(toText(value))
+  const text = toText(value)
+  if (text.trim() === '') return 0 // 纯空白/空串：零信息，零 token（T5）
+  const [cjk, other] = classifyChars(text)
   return Math.ceil(cjk * 1.5 + other * 0.25)
 }

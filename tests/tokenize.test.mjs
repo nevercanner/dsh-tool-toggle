@@ -54,6 +54,10 @@ const check = (name, ok, extra = '') => results.push({ name, ok, extra })
   check('T4c 空串 = 0', estimateTokens('') === 0)
   check('T4d 数字等非字符串走 String() 兜底', Number.isFinite(estimateTokens(42)))
   check('T4e 估算器标识已更新（报告据此拒绝混口径）', TOKEN_ESTIMATOR === 'cjk1.5+ascii0.25@1', TOKEN_ESTIMATOR)
+  // ── T5. 空串 / 纯空白 → 0 ─────────────────────────────────────────
+  check('T5 空串 = 0', estimateTokens('') === 0)
+  check('T5b 纯空白 = 0（零信息零 token）', estimateTokens('   ') === 0 && estimateTokens('\t\n') === 0, String(estimateTokens('   ')))
+  check('T5c 空白字符串在 JSON 里仍按外层非空白计（序列化本身有字符）', estimateTokens({ description: '   ' }) > 0)
 
   // CJK 扩展区字符也按 CJK 计
   check('T4f CJK 扩展 A 区按 1.5/字', estimateTokens('㐀㐁') === 3, `㐀㐁 → ${estimateTokens('㐀㐁')}`)

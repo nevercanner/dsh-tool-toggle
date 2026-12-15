@@ -32,6 +32,8 @@ export type SourcePriorConfig = {
   threshold?: number
   /** 文件 mtime 超过该天数视为过期、忽略（默认 30） */
   maxAgeDays?: number
+  /** priors.json 路径（任务书配置名；等价 path） */
+  priorPath?: string
 }
 
 /** 默认阈值：来源调用率 < 5% = 历史几乎不用 */
@@ -66,8 +68,13 @@ export type SourcePriorDeps = {
   now: () => number
 }
 
-function resolvePath(path: string | undefined): string {
-  const raw = typeof path === 'string' && path !== '' ? path : defaultPriorsPath()
+function resolvePath(path: string | undefined, priorPath: string | undefined): string {
+  // priorPath 为任务书配置名；path 为既有名（向后兼容，两者都给时 priorPath 优先）
+  const raw = typeof priorPath === 'string' && priorPath !== ''
+    ? priorPath
+    : typeof path === 'string' && path !== ''
+      ? path
+      : defaultPriorsPath()
   if (raw.startsWith('~')) return join(homedir(), raw.slice(2))
   return raw
 }
@@ -84,7 +91,7 @@ export function loadSourcePriors(
   deps: SourcePriorDeps = { readFile: (p) => readFileSync(p, 'utf8'), statFile: (p) => { const s = statSync(p); return { mtimeMs: s.mtimeMs } }, now: () => Date.now() },
 ): SourcePriors | undefined {
   if (config?.enabled !== true) return undefined
-  const path = resolvePath(config.path)
+  const path = resolvePath(config.path, config.priorPath)
   const threshold = Math.max(0, Number(config.threshold ?? DEFAULT_SOURCE_PRIOR_THRESHOLD))
   const maxAgeDays = Math.max(1, Number(config.maxAgeDays ?? 30))
   let raw: unknown

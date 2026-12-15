@@ -1381,16 +1381,21 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       callCountTotal: usage.total,
       callCounts: Object.fromEntries(usage.calls),
       schemaCacheHit: schemaCacheHit === true,
+      // D3 fail-open：decision 生成失败不影响旧字段写入（JSONL 照常落盘）
       ...(() => {
-        const lastDecisions = states.get(agentId)?.lastDecisions
-        return lastDecisions
-          ? {
-              decision: {
-                kept: lastDecisions.filter((entry) => entry.action === 'keep').map((entry) => ({ tool: entry.name, reason: entry.reason })),
-                dropped: lastDecisions.filter((entry) => entry.action === 'drop').map((entry) => ({ tool: entry.name, reason: entry.reason })),
-              },
-            }
-          : {}
+        try {
+          const lastDecisions = states.get(agentId)?.lastDecisions
+          return lastDecisions
+            ? {
+                decision: {
+                  kept: lastDecisions.filter((entry) => entry.action === 'keep').map((entry) => ({ tool: entry.name, reason: entry.reason })),
+                  dropped: lastDecisions.filter((entry) => entry.action === 'drop').map((entry) => ({ tool: entry.name, reason: entry.reason })),
+                },
+              }
+            : {}
+        } catch {
+          return {}
+        }
       })(),
     })
   }
@@ -1548,7 +1553,13 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     let sourcePriors: SourcePriors | undefined
     if (cleanupConfig.sourcePrior?.enabled === true) {
       try {
-        sourcePriors = loadPriorsOnce()
+        // priorPath（任务书配置名）与 path（既有名）都认；type 联合已声明
+        const priorCfg = cleanupConfig.sourcePrior as { path?: string; priorPath?: string }
+        sourcePriorsCache = loadSourcePriors({
+          ...priorCfg,
+          path: priorCfg.priorPath ?? priorCfg.path,
+        })
+        sourcePriors = sourcePriorsCache
       } catch {
         sourcePriors = undefined
       }
@@ -1560,11 +1571,14 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     const sourceDropped = new Set<string>()
     if (sourcePriors) {
       const priorThreshold = Math.max(0, Number(cleanupConfig.sourcePrior?.threshold ?? 0.05) || 0)
+      const appliedNow = state.applied ? state.applied.split('\u0000') : []
       for (const name of names) {
         const seenTurn = state.newlyConnected.get(name)
         if (seenTurn === undefined || seenTurn === 0 || turn - seenTurn > 1) continue
         const prior = sourcePriorOf(name, sourcePriors)
         if (prior === undefined || prior >= priorThreshold) continue
+        // S4 幂等：已在 allow（显式打开过）的工具不 drop —— 用户意图优先于先验
+        if (appliedNow.includes(name)) continue
         sourceDropped.add(name)
       }
     }

@@ -226,6 +226,10 @@ node scripts/tool-report.mjs --path diagnostics/fixture-tool-usage.jsonl
 
 右侧栏「工具节省」tab → iframe 指向 dashboard（只读诊断数据，不写、不触发任何工具开关；路由 404 或数据 empty → 降级文案）。
 
+#### decision.reason 枚举（与任务书命名映射）
+
+cleanup.ts 实际枚举：`core` · `core-grace` · `pinned` · `explicit` · `inflight` · `chain` · `relevant`（= 任务书 "score"：词面+衰减双高分保住）· `stale`（判卸）· `source-prior`（来源先验判死）。self-tool / own-layer 不进 cleanup reason（它们是 dashboard 的 costClass口径，记录「为什么永远在」由面板成本类别承担）——审计面由 costClass 四类 + decision 联合覆盖。
+
 #### 口径（防误读，写进导出脚注）
 
 - costClass 四类：`attributable`（继承工具，restrict/cleanup 隐藏后省下的算收益）/ `own-layer`（ops_*/dev_* 等绕过 restrict，固定成本）/ `self-tool`（tool_permission/tool_toggle，固定成本）/ `core-floor`（自适应核心集，固定成本）

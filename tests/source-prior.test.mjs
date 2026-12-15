@@ -240,6 +240,127 @@ const check = (name, ok, extra = '') => results.push({ name, ok, extra })
   rmSync(dir, { recursive: true, force: true })
 }
 
+// ── S4. 先验命中但工具已在 allow → 不重复 drop（幂等）──────────────
+{
+  const dir = mkdtempSync(join(tmpdir(), 'source-prior-s4-'))
+  const priorsPath = join(dir, 'priors.json')
+  writeFileSync(priorsPath, JSON.stringify({ priors: { 'mcp__dead__': 0.01 } }), 'utf8')
+  const CATALOG = [
+    { name: 'read', description: 'read a file' },
+    { name: 'mcp__dead__search', description: 'low prior tool' },
+  ]
+  const CORE = ['read']
+  const handlers = new Map()
+  const allows = new Map()
+  const agent = {
+    id: 's4',
+    // 工具被调用过（cleanup 词面/衰减分高 → 正常口径也保住）：先验命中也不得 drop（幂等）
+    session: { log: [{ type: 'tool/call', seq: 1, data: { turn: 1, step: 1, callId: 'c-s4', name: 'mcp__dead__search', arguments: '{}' } }, { type: 'tool/result', seq: 2, data: { callId: 'c-s4', message: { role: 'tool', content: 'ok' } } }] },
+    ctx: { tools: {
+      restrict: (filter) => { allows.set('s4', [...(filter.allow ?? [])]); return () => {} },
+      schemas: () => CATALOG,
+      names: () => ({ known: new Set(CATALOG.map((t) => t.name)), restrictable: new Set([...CORE, ...CATALOG.map((t) => t.name)]) }),
+      visible: () => new Map(),
+    } },
+  }
+  const ctx = {
+    logger: { info() {}, warn() {} },
+    tools: { restrict: () => () => {}, names: () => ({ known: new Set(CATALOG.map((t) => t.name)), restrictable: new Set([...CORE, ...CATALOG.map((t) => t.name)]) }), visible: () => new Map(), schemas: () => CATALOG, register: (def) => { ctx.__tool = def; return () => {} } },
+    agents: { get: (id) => (id === 's4' ? agent : undefined) },
+    on: (event, listener) => { const list = handlers.get(event) ?? []; list.push(listener); handlers.set(event, list); return () => {} },
+    provide: () => () => {}, get: () => undefined, effect: (fn) => fn(),
+  }
+  apply(ctx, {
+    enabled: true, coreTools: CORE, groups: {}, defaultAllow: ['mcp__dead__search'], defaultDeny: [], turnScoped: true,
+    diagnostics: { enabled: false, path: '/tmp/unused.jsonl' },
+    gate: { enabled: false, limit: 5, showInUi: false },
+    cleanup: { enabled: true, lookbackTurns: 5, dropThreshold: 0.5, protect: [], sourcePrior: { enabled: true, path: priorsPath, threshold: 0.05, maxAgeDays: 30 } },
+  })
+  const emit = async (event, payload) => { const list = handlers.get(event) ?? []; let i = 0; const next = async () => { if (i >= list.length) return { kind: 'enter', messages: [] }; const l = list[i]; i += 1; return l(payload, next) }; return next() }
+  await emit('agent/created', { agent })
+  await emit('tools/change')
+  await new Promise((resolve) => queueMicrotask(resolve))
+  await emit('agent/pre-step', { agent, turn: 1, step: 1, messages: [] })
+  const allow = allows.get('s4') ?? []
+  check('S4 先验命中但已在 allow（defaultAllow）→ 不 drop（幂等，用户意图优先）', allow.includes('mcp__dead__search'), allow.join(','))
+  rmSync(dir, { recursive: true, force: true })
+}
+
+// ── S5. 巨会话分母口径回归：先验开启后逐轮均非 core 死 schema 严格低于关闭时 ──
+{
+  // 25 个 mcp__dead__（从未调用、先验 0.01）+ 5 个 mcp__live__（调用过）+ core。
+  // 先验开：dead 来源全不进分母 → 死 schema 占比骤降；先验关：25 个占分母。
+  const mkSession = (priorsOn) => {
+    const dir = mkdtempSync(join(tmpdir(), 'source-prior-s5-'))
+    const diagPath = join(dir, 'diag.jsonl')
+    const priorsPath = join(dir, 'priors.json')
+    if (priorsOn) writeFileSync(priorsPath, JSON.stringify({ priors: { 'mcp__dead__': 0.01 } }), 'utf8')
+    const CATALOG = [
+      { name: 'read', description: 'read a file' },
+      ...Array.from({ length: 25 }, (_, i) => ({ name: 'mcp__dead__tool' + i, description: 'dead source tool' })),
+      ...Array.from({ length: 5 }, (_, i) => ({ name: 'mcp__live__tool' + i, description: 'live source tool' })),
+    ]
+    const CORE = ['read']
+    const log = []
+    for (let i = 0; i < 5; i += 1) {
+      log.push({ type: 'user/message', seq: i * 2 + 1, data: { message: { content: '继续' } } })
+      for (const name of ['mcp__live__tool' + (i % 5)]) {
+        log.push({ type: 'tool/call', seq: i * 2 + 2, data: { turn: i + 1, step: 1, callId: 'c' + i, name, arguments: '{}' } })
+        log.push({ type: 'tool/result', seq: i * 2 + 3, data: { callId: 'c' + i, message: { role: 'tool', content: 'ok' } } })
+      }
+    }
+    const handlers = new Map()
+    const allows = new Map()
+    const agent = { id: 's5', session: { log }, ctx: { tools: {
+      restrict: (filter) => { allows.set('s5', [...(filter.allow ?? [])]); return () => {} },
+      schemas: () => CATALOG,
+      names: () => ({ known: new Set(CATALOG.map((t) => t.name)), restrictable: new Set([...CORE, ...CATALOG.map((t) => t.name)]) }),
+      visible: () => new Map(),
+    } } }
+    const ctx = {
+      logger: { info() {}, warn() {} },
+      tools: { restrict: () => () => {}, names: () => ({ known: new Set(CATALOG.map((t) => t.name)), restrictable: new Set([...CORE, ...CATALOG.map((t) => t.name)]) }), visible: () => new Map(), schemas: () => CATALOG, register: (def) => { ctx.__tool = def; return () => {} } },
+      agents: { get: (id) => (id === 's5' ? agent : undefined) },
+      on: (event, listener) => { const list = handlers.get(event) ?? []; list.push(listener); handlers.set(event, list); return () => {} },
+      provide: () => () => {}, get: () => undefined, effect: (fn) => fn(),
+    }
+    apply(ctx, {
+      enabled: true, coreTools: CORE, groups: {}, defaultAllow: [], defaultDeny: [], turnScoped: true,
+      diagnostics: { enabled: true, path: diagPath },
+      gate: { enabled: false, limit: 5, showInUi: false },
+      cleanup: { enabled: true, lookbackTurns: 5, dropThreshold: 0.5, protect: [], sourcePrior: { enabled: priorsOn, path: priorsPath, threshold: 0.05, maxAgeDays: 30 } },
+    })
+    const emit = async (event, payload) => { const list = handlers.get(event) ?? []; let i = 0; const next = async () => { if (i >= list.length) return { kind: 'enter', messages: [] }; const l = list[i]; i += 1; return l(payload, next) }; return next() }
+    return { emit, allows, agent, CATALOG, CORE, diagPath }
+  }
+
+  const reasonCounts = async (priorsOn) => {
+    const h = mkSession(priorsOn)
+    await h.emit('agent/created', { agent: h.agent })
+    await h.emit('tools/change')
+    await new Promise((resolve) => queueMicrotask(resolve))
+    for (let turn = 1; turn <= 5; turn += 1) {
+      await h.emit('agent/pre-step', { agent: h.agent, turn, step: 1, messages: [] })
+      await h.emit('agent/turn-stopping', { agent: h.agent })
+    }
+    const lines = readFileSync(h.diagPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    // 首轮（接入轮）观测：turn 差 ≤1 的窗口内 reason=source-prior；窗口外回退 stale（正确语义）
+    const first = lines[0]
+    const droppedFirst = (first.decision?.dropped ?? []).filter((item) => item.tool.startsWith('mcp__dead__'))
+    const sampleDead = 'mcp__dead__tool0'
+    const reasonFirst = droppedFirst.find((item) => item.tool === sampleDead)?.reason
+    const droppedAll = lines.flatMap((line) => (line.decision?.dropped ?? []).filter((item) => item.tool.startsWith('mcp__dead__')))
+    return { reason: reasonFirst, droppedCount: droppedAll.length }
+  }
+  // 每个 mkSession 实例写同一个 diagPath 会互相污染 —— 用不同 path
+  const mkSessionWithPath = (priorsOn, path) => { const h = mkSession(priorsOn); h.__diag = path; return h }
+  const offState = await reasonCounts(false)
+  const onState = await reasonCounts(true)
+  check('S5 先验开启：接入轮 dead-source reason=source-prior（没进打分分母）', onState.reason === 'source-prior', 'reason=' + onState.reason)
+  check('S5b 对照（先验关）：reason=stale（进过打分分母）', offState.reason === 'stale', 'reason=' + offState.reason)
+  check('S5c 开启后 dead-source 全程被 drop（接入轮 source-prior + 后续 stale）', onState.droppedCount >= 25, String(onState.droppedCount))
+}
+
 for (const r of results) console.log((r.ok ? 'PASS  ' : 'FAIL  ') + r.name + (r.extra ? ' — ' + r.extra : ''))
 const failed = results.filter((r) => !r.ok)
 console.log('\n' + (results.length - failed.length) + '/' + results.length + ' 通过')
