@@ -58,16 +58,30 @@ if (estimators.size > 1) {
 }
 const estimator = [...estimators][0] ?? '(未标注)'
 
+// 前缀失效口径：allow 签名（allow.join('\0')）相邻记录间的变化次数。
+// JSONL 不落 allow 本身，用「本轮进入请求的工具名排序后 join」作签名代理
+// （recordStep 的 enabledTools 来自 restrict 过滤后的 schemas，与 allow 同源）。
+// 只在汇总层计算，不改 JSONL 每行结构。
+let prefixInvalidations = 0
+const prefixSignaturePrev = new Map()
 // 按会话聚合：每个会话的最后一个快照决定「当前开启了什么」
 const sessions = new Map()
 for (const record of records) {
   const id = record.sessionId ?? '(unknown)'
   let session = sessions.get(id)
   if (!session) {
-    session = { id, tokens: new Map(), calls: new Map(), last: record, turns: 0, records: 0 }
+    session = { id, tokens: new Map(), calls: new Map(), last: record, turns: 0, records: 0, prefixInvalidations: 0 }
     sessions.set(id, session)
   }
   session.records += 1
+  const signature = Array.isArray(record.enabledTools)
+    ? record.enabledTools.map((entry) => entry.name).sort().join('\0')
+    : ''
+  if (prefixSignaturePrev.has(id) && prefixSignaturePrev.get(id) !== signature) {
+    prefixInvalidations += 1
+    session.prefixInvalidations += 1
+  }
+  prefixSignaturePrev.set(id, signature)
   session.turns = Math.max(session.turns, Number(record.turn) || 0)
   session.last = record
   for (const entry of record.enabledTools ?? []) {
@@ -134,6 +148,9 @@ if (asJson) {
         deadSharePct: Number(share.toFixed(2)),
         threshold,
         pass: share <= threshold,
+        /** allow 签名变化次数 / 记录数（前缀缓存抖动比；参考列，不作为门槛） */
+        prefixInvalidations,
+        prefixInvalidationRatio: records.length === 0 ? 0 : Number((prefixInvalidations / records.length).toFixed(4)),
         dead: dead.map((name) => ({ name, tokens: tools.get(name)?.tokens ?? 0 })),
         tools: sorted,
       },
@@ -196,6 +213,7 @@ console.log(`  阈值                   ${threshold}%`)
 console.log(`  判定                   ${verdict}`)
 console.log('参考列（不作为门槛）：')
 console.log(`  工具定义 token 合计    ${num(totalTokens)}（基线约 11,000）`)
+console.log(`  前缀失效比            ${prefixInvalidations}/${records.length} = ${((records.length === 0 ? 0 : prefixInvalidations / records.length) * 100).toFixed(2)}%（allow 签名变化次数 / 记录数）`)
 console.log(`  死 schema token 合计   ${num(deadTokens)}（${dead.length} 个工具）`)
 if (sessionShares.length > 0) {
   console.log('  单会话快照：')
