@@ -1,3 +1,11 @@
+## 0.6.0
+
+- **预测式预热（cleanup.warmup，默认关闭）**：predictWarmup() 纯函数三信号（query 意图关键词 → 前缀映射 / A→B 转移共现 turn 差 ≤1 / 会话前期大池子预开核心候选），预热工具带租期（复用 expiry.stableTurns 口径），到期未调用自动回收，挂在 pre-step 已有重算点；compile 里与 pinned/explicit 同级参与 allow，forceDenied 豁免；失败 fail-open。
+- **schema token 增量缓存（默认开启）**：compile() 对 allow 签名做 LRU 64 缓存，命中跳过逐工具估算；schemaHash（投影 + 排序键 + sha256）变化才重算。诊断 JSONL 增字段 schemaCacheHit。
+- **自适应 dropThreshold（cleanup.adaptiveThreshold，默认关闭）**：resolveThreshold() 纯函数，短会话（turn < 30 且工具数 < 120）用 0.5、巨会话用 giantThreshold（默认 0.3）；关闭时恒返回配置值。
+- **前缀失效指标**：tool-report 汇总层新增 prefixInvalidations / 记录数（allow 签名变化次数），JSON 与文本输出都有，不改 JSONL 行结构。
+- **测试**：新增 predict（30）/ adaptive-threshold（15）/ schema-cache（19）三套契约用例；npm test 全绿，matrix 门槛（短 ≤5% / 巨 ≤20%）不回退；顺带修复 fixture-diagnostics 的 0.3.0 mock 迁移遗漏。
+
 ## 0.5.23
 
 - **工具图注入修复**：section 调用从裸字符串改为具名对象（name + text），与宿主 API（dsh-genui / dsh-tencent-docs 同款）一致——v0.5.22 传裸字符串被宿主静默跳过，工具图段从未渲染；模型不知道工具可开关的根因即此。

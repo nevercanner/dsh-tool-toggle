@@ -52,6 +52,18 @@ v0.2.0 起这层开关有了「每轮默认」语义：可以让某轮**临时**
 
 `names`/`allow`/`deny` 也接受字符串形态（JSON 数组或逗号分隔）——绕过宿主参数校验的路径（回放、直调）传字符串时按此归一化，不会按字符拆分（`'shell'` → `s,h,e,l,l` 那种）。
 
+### 预测式预热（`cleanup.warmup`，默认关闭）
+
+开启后，模型还没开口要工具，插件就按三个信号把大概率会用的隐藏工具提前放进 allow：
+
+| 信号 | 触发 | 预开什么 |
+|---|---|---|
+| a | query 命中 `intentMap` 关键词 | 前缀匹配的隐藏工具 |
+| b | 调用历史里 A→B 共现（turn 差 ≤ 1） | B（当前未 visible） |
+| c | turn ≤ 3 且工具池 ≥ 20 | 核心候选集中未 visible 的 |
+
+预热工具有租期（默认 2 轮，复用 `cleanup.expiry.stableTurns` 口径）：到期未调用自动回收，调用过则刷新租约；回收挂在 pre-step 已有的重算点，不新造路径。预热失败 fail-open（只 warn、保持原 allow）。
+
 ## 验收：restrict 生效的判据
 
 restrict 生效 ≠ visible 压到 2–3。判据（2026-12-10 真实会话实测定稿，替代旧的「visible=2–3」判据）：
@@ -116,6 +128,21 @@ cleanup:                                        # 每轮强制清理（阶段二
     stableTurns: 2                               # 连续 K 轮在用保持稳定
     pendingRetentionTurns: 2                   # 驻留窗口外再宽限的轮数，超龄未回调用出队回收（默认 2）
 ```
+
+#### 新增配置项（v0.5.24 起，默认全部关闭）
+
+| 配置项 | 默认 | 作用 |
+|---|---|---|
+| `cleanup.warmup.enabled` | `false` | 预测式预热总开关 |
+| `cleanup.warmup.maxWarmup` | `3` | 一轮最多预热几个工具（截断） |
+| `cleanup.warmup.intentMap` | `{}` | query 关键词 → 工具名前缀映射，如 `{ "浏览器": ["dsh_browser_"] }` |
+| `cleanup.warmup.useTransition` | `true` | 转移矩阵信号（A→B 共现，turn 差 ≤1） |
+| `cleanup.warmup.stableTurns` | 复用 `expiry.stableTurns`（2） | 预热租期（轮），到期未调用自动回收 |
+| `cleanup.adaptiveThreshold.enabled` | `false` | 自适应 dropThreshold 总开关 |
+| `cleanup.adaptiveThreshold.shortSessionTurns` | `30` | turn < 该值算短会话 |
+| `cleanup.adaptiveThreshold.giantToolPool` | `120` | 可见工具数 ≥ 该值算巨会话 |
+| `cleanup.adaptiveThreshold.giantThreshold` | `0.3` | 巨会话阈值（短会话固定 0.5） |
+| `diagnostics` JSONL `schemaCacheHit` 字段 | 自动 | 本次请求 allow 签名是否命中 schema token 缓存（汇总层消费） |
 
 ### 会话中途接入的工具（`tools/change` 同步）
 
@@ -314,6 +341,12 @@ cleanup:
 
 运行期也可以用 `tool_permission` 的 `action:"on", scope:"session"`：会话级开启会自动进 `pinned`。
 
+## 预测预热开启后矩阵门槛不变（回归断言）
+
+`cleanup.warmup.enabled: true` 开启后，`tests/predict.test.mjs` 的 R1 用例在同一份 fixture 上
+重跑死 schema 占比断言：≤5% 且非 core 死 schema 归零 —— 与预热关闭时同档。三个信号在
+默认配置下都不新增死工具（intentMap 默认为空、转移信号只预热调用过的工具、阶段信号只预热
+核心候选），所以门槛不回退。这条断言随 `npm test` 一起跑。
 ## 真实会话 2×2（`npm run tools:matrix`）
 
 `scripts/cleanup-matrix.mjs` 按 header 顺序重放 `planCleanup`，把 `dropThreshold × chainTurns`
