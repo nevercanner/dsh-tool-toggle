@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../lib/index.js'
 import { createSchemaCache, stableSchemaHash, estimateToolTokens, projectToolSchema } from '../lib/schema-cache.js'
+import { TOKEN_ESTIMATOR } from '../lib/tokenize.js'
 
 const results = []
 const check = (name, ok, extra = '') => results.push({ name, ok, extra })
@@ -176,7 +177,7 @@ function makeHost(options = {}) {
   const record = fifth[4]
   check(
     'C1b 现有 JSONL 字段齐全（estimator/turn/enabledTools…）',
-    record.estimator === 'chars/4@1' && record.turn === 5 && Array.isArray(record.enabledTools) && typeof record.toolDefinitionTokens === 'number',
+    record.estimator === TOKEN_ESTIMATOR && record.turn === 5 && Array.isArray(record.enabledTools) && typeof record.toolDefinitionTokens === 'number',
     JSON.stringify(Object.keys(record)))
 
   rmSync(dir, { recursive: true, force: true })

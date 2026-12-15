@@ -11,7 +11,7 @@
  *
  * 口径（与 `real-session-baseline.mjs` 一致，便于和阶段一数字对上）：
  *   · 死 schema = 该轮 `enabled` 里 **整段会话从未被调用** 的工具；
- *   · token 仍是 chars/4 估算（`estimateTokens`），绝对值偏低，占比不受影响；
+ *   · token 按 estimateTokens（v0.6.0 起 CJK 1.5/字 + ASCII 0.25/字），占比不受影响；
  *   · `request/header` 里 **没有 `tools` 键** 的行不计入样本 —— 这不是「0 个工具」，
  *     是「部分 header（只有 config）」。真实案例：session-0ce6e358 seq=199
  *     `reason=change` 的 header 只有 `{config}`，紧跟 model/selection 切换。
@@ -23,6 +23,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { zstdDecompressSync } from 'node:zlib'
 import { planCleanup } from '../lib/cleanup.js'
+import { estimateTokens } from '../lib/tokenize.js'
 
 const CORE = ['read', 'edit', 'todo_write', 'skill']
 const SELF_TOOLS = ['tool_permission', 'tool_toggle']
@@ -103,7 +104,7 @@ export function collectSession(text) {
         tools: tools.map((definition) => ({
           name: String(definition?.name ?? definition?.function?.name ?? ''),
           description: String(definition?.description ?? definition?.function?.description ?? ''),
-          tokens: Math.ceil(JSON.stringify(definition).length / 4),
+          tokens: estimateTokens(definition),
         })).filter((tool) => tool.name !== ''),
       })
     }

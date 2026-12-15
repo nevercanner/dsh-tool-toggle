@@ -169,7 +169,7 @@ console.log(
   `记录 ${records.length} 行 · 会话 ${sessions.size} 个 · 估算器 ${estimator}` +
     (badLines.length > 0 ? ` · 坏行 ${badLines.length}` : ''),
 )
-console.log('\n口径说明：chars/4 估算，中文约 1–1.5 token/字，绝对值偏低；占比指标不受影响。')
+console.log('\n口径说明：CJK 1.5 token/字 + 其余 0.25 token/字（v0.6.0 起），绝对值仍偏低；占比指标不受影响。')
 console.log('\n会话快照：')
 console.log(`  ${pad('sessionId', 26)}${pad('轮次', 6)}${pad('工具数', 8)}${pad('定义token', 12)}${pad('死schema token', 16)}占比`)
 for (const session of sessionShares) {
