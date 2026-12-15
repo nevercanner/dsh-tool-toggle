@@ -53,6 +53,15 @@ export type ToolUsageRecord = {
    * 只在汇总层消费：逐轮看「缓存到底省没省」，不参与任何判定。
    */
   schemaCacheHit?: boolean
+  /**
+   * 本轮清理的决定归因（cleanup 保护规则 + score + source-prior）。
+   * kept/dropped 各条目 {tool, reason}；只在汇总层消费（tool-report 的 reason 占比），
+   * 不参与任何判定。cleanup 未开启或未跑过时为 undefined。
+   */
+  decision?: {
+    kept: Array<{ tool: string; reason: string }>
+    dropped: Array<{ tool: string; reason: string }>
+  }
 }
 
 export type DiagnosticsOptions = {

@@ -110,6 +110,8 @@ export type CleanupDecision = {
     | 'chain'
     | 'relevant'
     | 'stale'
+    /** 来源先验判死（cleanup.sourcePrior）：新接入 + 来源调用率低，直接 drop */
+    | 'source-prior'
 }
 
 export type CleanupResult = {

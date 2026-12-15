@@ -63,6 +63,8 @@ const estimator = [...estimators][0] ?? '(未标注)'
 // （recordStep 的 enabledTools 来自 restrict 过滤后的 schemas，与 allow 同源）。
 // 只在汇总层计算，不改 JSONL 每行结构。
 let prefixInvalidations = 0
+// 决策归因：cleanup 每轮决定的 reason 分布（kept/dropped 合计口径）
+const reasonCounts = new Map()
 const prefixSignaturePrev = new Map()
 // 按会话聚合：每个会话的最后一个快照决定「当前开启了什么」
 const sessions = new Map()
@@ -80,6 +82,12 @@ for (const record of records) {
   if (prefixSignaturePrev.has(id) && prefixSignaturePrev.get(id) !== signature) {
     prefixInvalidations += 1
     session.prefixInvalidations += 1
+  }
+  for (const group of [record.decision?.kept, record.decision?.dropped]) {
+    if (!Array.isArray(group)) continue
+    for (const item of group) {
+      if (item && typeof item.reason === 'string' && item.reason !== '') reasonCounts.set(item.reason, (reasonCounts.get(item.reason) ?? 0) + 1)
+    }
   }
   prefixSignaturePrev.set(id, signature)
   session.turns = Math.max(session.turns, Number(record.turn) || 0)
@@ -151,6 +159,8 @@ if (asJson) {
         /** allow 签名变化次数 / 记录数（前缀缓存抖动比；参考列，不作为门槛） */
         prefixInvalidations,
         prefixInvalidationRatio: records.length === 0 ? 0 : Number((prefixInvalidations / records.length).toFixed(4)),
+        /** cleanup 决定归因：reason → 出现次数（kept+dropped 合计口径） */
+        reasons: Object.fromEntries(reasonCounts),
         dead: dead.map((name) => ({ name, tokens: tools.get(name)?.tokens ?? 0 })),
         tools: sorted,
       },
@@ -194,6 +204,13 @@ sorted.slice(0, top).forEach((tool, index) => {
   )
 })
 
+if (reasonCounts.size > 0) {
+  const reasonTotal = [...reasonCounts.values()].reduce((sum, count) => sum + count, 0)
+  console.log('\n清理决定归因（reason 占比）：')
+  for (const [reason, count] of [...reasonCounts.entries()].sort((left, right) => right[1] - left[1])) {
+    console.log(`  ${pad(reason, 14)}${(count / reasonTotal * 100).toFixed(1)}%`)
+  }
+}
 console.log('\n死 schema 明细（开启但从未被调用）：')
 if (dead.length === 0) {
   console.log('  无')

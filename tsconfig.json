@@ -14,5 +14,5 @@
     "sourceMap": true,
     "noImplicitAny": false
   },
-  "include": ["src/index.ts", "src/predict.ts", "src/schema-cache.ts", "src/adaptive-threshold.ts", "src/types/**/*.d.ts"]
+  "include": ["src/index.ts", "src/predict.ts", "src/schema-cache.ts", "src/adaptive-threshold.ts", "src/source-prior.ts", "src/types/**/*.d.ts"]
 }

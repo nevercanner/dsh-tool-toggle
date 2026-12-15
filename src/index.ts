@@ -18,10 +18,11 @@ import { createHash } from 'node:crypto'
 import { resolve } from 'node:path'
 import z from '@deepseek-ai/schemastery'
 import { createDiagnostics, tokensOfDefinition } from './diagnostics.js'
-import { planCleanup } from './cleanup.js'
+import { planCleanup, type CleanupDecision } from './cleanup.js'
 import { predictWarmup } from './predict.js'
 import { resolveThreshold } from './adaptive-threshold.js'
 import { createSchemaCache, estimateToolTokens, stableSchemaHash } from './schema-cache.js'
+import { loadSourcePriors, sourcePriorOf, type SourcePriors } from './source-prior.js'
 import { collectHistory } from './history.js'
 import {
   createExpiryState,
@@ -231,6 +232,22 @@ export const Config = z.object({
           giantThreshold: z.number().min(0).max(1).default(0.3),
         })
         .default({ enabled: false, shortSessionTurns: 30, giantToolPool: 120, giantThreshold: 0.3 }),
+      /**
+       * 来源级先验（巨会话地板）：新接入工具若来源前缀（如 mcp__rea__）在跨会话
+       * 历史 JSONL 里的调用率低于 threshold，直接判 dropped（reason="source-prior"），
+       * 不进打分分母。priors.json 缺失/损坏/超龄 → 整个特性 fail-open 回退旧口径。
+       */
+      sourcePrior: z
+        .object({
+          enabled: z.boolean().default(false),
+          /** priors.json 路径（~/ 展开；默认 ~/.dsh/tool-toggle/priors.json） */
+          path: z.string().default('~/.dsh/tool-toggle/priors.json'),
+          /** 低于该调用率直接判 dropped（默认 0.05） */
+          threshold: z.number().min(0).max(1).default(0.05),
+          /** 文件 mtime 超过该天数视为过期、忽略（默认 30） */
+          maxAgeDays: z.number().default(30),
+        })
+        .default({ enabled: false, path: '~/.dsh/tool-toggle/priors.json', threshold: 0.05, maxAgeDays: 30 }),
       expiry: z
         .object({
           /** 过期模式；只有 'call' 已实现，其余值回退 'call' 并留 warn */
@@ -255,6 +272,7 @@ export const Config = z.object({
       pendingExpiryTurns: 2,
       warmup: { enabled: false, maxWarmup: 3, intentMap: {}, useTransition: true },
       adaptiveThreshold: { enabled: false, shortSessionTurns: 30, giantToolPool: 120, giantThreshold: 0.3 },
+      sourcePrior: { enabled: false, path: '~/.dsh/tool-toggle/priors.json', threshold: 0.05, maxAgeDays: 30 },
       expiry: { mode: 'call', stableTurns: 2 },
     }),
   /**
@@ -324,6 +342,8 @@ export interface PluginConfig {
       giantToolPool?: number
       giantThreshold?: number
     }
+    /** 来源级先验；默认关闭 */
+    sourcePrior?: { enabled?: boolean; path?: string; threshold?: number; maxAgeDays?: number }
     /** 调用级临时令牌；mode 只有 'call' 已实现，'turn'/'ttl' 回退 'call' */
     expiry?: { mode?: string; stableTurns?: number; pendingRetentionTurns?: number }
   }
@@ -464,6 +484,14 @@ type AgentState = {
   activeWarmup: Set<string>
   /** 最近调用的滚动窗口（predictWarmup 的 callHistory 输入，cap 128） */
   recentCalls: Array<{ tool: string; turn: number }>
+  /**
+   * 新接入工具（tools/change 冲刷时记录）→ 首次被 cleanup 看见的轮次。
+   * 轮次差 ≤ 1 且来源先验 < 0.05 → 直接判 dropped（source-prior），不进打分分母。
+   * 值 0 = 已接入但还没被 cleanup 看见过（轮次未知）。
+   */
+  newlyConnected: Map<string, number>
+  /** 最近一轮的清理决定（含 source-prior 合成条目）：诊断归因字段的数据源 */
+  lastDecisions?: Array<{ name: string; reason: string; action: 'keep' | 'drop' }>
   /** 每工具调用画像，清理打分用（与 diagnostics 无关，关掉埋点也照常维护） */
   usage: Map<string, { lastUsedTurn?: number; count: number }>
   /** session.log 已处理到的 seq（增量扫描，避免每轮重扫全部事件） */
@@ -1047,6 +1075,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
         warmup: new Map<string, number>(),
         activeWarmup: new Set<string>(),
         recentCalls: [],
+        newlyConnected: new Map<string, number>(),
         usage: new Map<string, { lastUsedTurn?: number; count: number }>(),
         /** 同上：cursor 的语义是「已消费到的最大 seq」，起点 -1 才与 seq>cursor 的增量判定自洽 */
         logCursor: -1,
@@ -1091,6 +1120,16 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     knownSync.viewCalls += 1
     const state = states.get(agentId)
     if (!state) return
+    // 新接入工具（known 里出现、上次 applied allow 里没有的）→ 记进 newlyConnected，
+    // cleanup 首次看见时分配轮次；来源先验判死只对「差 ≤1 轮的新接入」生效。
+    try {
+      const known = knownOf(agentId)
+      const previous = state.applied ? state.applied.split('\u0000') : []
+      for (const name of known) {
+        if (SELF_TOOLS.includes(name) || previous.includes(name)) continue
+        if (!state.newlyConnected.has(name)) state.newlyConnected.set(name, 0)
+      }
+    } catch { /* 观测失败不影响同步本身 */ }
     const before = state.applied
     syncing = true
     try {
@@ -1318,6 +1357,17 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       callCountTotal: usage.total,
       callCounts: Object.fromEntries(usage.calls),
       schemaCacheHit: schemaCacheHit === true,
+      ...(() => {
+        const lastDecisions = states.get(agentId)?.lastDecisions
+        return lastDecisions
+          ? {
+              decision: {
+                kept: lastDecisions.filter((entry) => entry.action === 'keep').map((entry) => ({ tool: entry.name, reason: entry.reason })),
+                dropped: lastDecisions.filter((entry) => entry.action === 'drop').map((entry) => ({ tool: entry.name, reason: entry.reason })),
+              },
+            }
+          : {}
+      })(),
     })
   }
 
@@ -1469,6 +1519,38 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
         )
       : cleanupConfig.dropThreshold
 
+    // 来源级先验（cleanup.sourcePrior，默认关闭）：新接入 + 来源调用率低 → 直接判 dropped。
+    // priors 文件缺失/损坏/超龄 → loadPriorsOnce 返回 undefined → 整段跳过（fail-open 回退打分）。
+    let sourcePriors: SourcePriors | undefined
+    if (cleanupConfig.sourcePrior?.enabled === true) {
+      try {
+        sourcePriors = loadPriorsOnce()
+      } catch {
+        sourcePriors = undefined
+      }
+    }
+    // 新接入工具的轮次落定：cleanup 首次看见 = 接入轮；「差 ≤1」才够格先验判死。
+    for (const [name, seenTurn] of state.newlyConnected) {
+      if (seenTurn === 0) state.newlyConnected.set(name, turn)
+    }
+    const sourceDropped = new Set<string>()
+    if (sourcePriors) {
+      const priorThreshold = Math.max(0, Number(cleanupConfig.sourcePrior?.threshold ?? 0.05) || 0)
+      for (const name of names) {
+        const seenTurn = state.newlyConnected.get(name)
+        if (seenTurn === undefined || seenTurn === 0 || turn - seenTurn > 1) continue
+        const prior = sourcePriorOf(name, sourcePriors)
+        if (prior === undefined || prior >= priorThreshold) continue
+        sourceDropped.add(name)
+      }
+    }
+
+    // 在用口径对齐（任务 6）：expiry 队列里 active callId 对应的工具与 history.pending
+    // 取并集喂 planCleanup —— 「结果未回」由 callId 生命周期表达的调用同样受 inflight 保护，
+    // 不再因 history 窗口裁剪而漏保护（两者本就是同一件事的两个来源）。
+    const expiryActive = [...new Set([...state.expiry.pending.values()].map((entry) => entry.name))].sort()
+    const inflight = [...new Set([...history.pending, ...expiryActive])].sort()
+
     // ── 预测式预热（cleanup.warmup，默认关闭）：在 planCleanup 之前算 ──
     // 候选宇宙 = 已知工具全表（known − SELF）；「未 visible」= 不在当前放行集里。
     // fail-open：预热炸了只 warn、保持原 allow 集合，绝不打断回合。
@@ -1497,6 +1579,9 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
             intentMap: cleanupConfig.warmup?.intentMap ?? {},
             useTransition: cleanupConfig.warmup?.useTransition !== false,
             coreTools: (config.coreTools?.length ? config.coreTools : pickCore(agentId)),
+            // 来源先验低的工具马上会被 cleanup 判死，不预热（分母口径一致）
+            sourcePriors: sourcePriors,
+            sourcePriorThreshold: cleanupConfig.sourcePrior?.threshold ?? 0.05,
           },
         )
         for (const name of predicted.warmup) {
@@ -1520,21 +1605,31 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       query: history.query,
       lookbackTurns: cleanupConfig.lookbackTurns,
       dropThreshold,
-      candidates: names.map((name) => ({ name, description: descriptionOf.get(name) ?? '' })),
+      candidates: names.filter((name) => !sourceDropped.has(name)).map((name) => ({ name, description: descriptionOf.get(name) ?? '' })),
       usage: Object.fromEntries(state.usage),
       core: pickCore(agentId),
       protectCore: cleanupConfig.protectCore === true,
       coreGrace: cleanupConfig.coreGrace ?? 0.5,
       pinned: [...new Set([...state.pinned, ...expandEntries(agentId, new Set(cleanupConfig.protect ?? []), known)])],
       explicit,
-      pending: history.pending,
+      pending: inflight,
       chain: history.chain,
     })
+
+    // 归因字段（任务 7）：本轮全部决定（含 source-prior 合成条目）存 state，
+    // 诊断 JSONL 每行带 decision.{kept,dropped}。
+    const decisions: CleanupDecision[] = [...plan.decisions]
+    for (const name of [...sourceDropped].sort()) {
+      decisions.push({ name, score: 0, lexical: 0, recency: 0, action: 'drop', reason: 'source-prior' })
+    }
+    decisions.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0))
+    state.lastDecisions = decisions.map((decision) => ({ name: decision.name, reason: decision.reason, action: decision.action }))
 
     // 预热豁免：租期仍有效的预热工具不进 forceDenied —— 否则 cleanup 会把刚
     // 预热进来的工具当死 schema 卸掉（预热与 pinned/explicit 同级参与 allow）。
     const next = new Set(plan.drop)
     for (const name of state.activeWarmup) next.delete(name)
+    for (const name of sourceDropped) next.add(name)
     const changed = next.size !== state.forceDenied.size
       || [...next].some((name) => !state.forceDenied.has(name))
     state.forceDenied = next
@@ -1547,6 +1642,20 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
 
   const cleanupConfig = config.cleanup
     ?? { enabled: true, lookbackTurns: 5, dropThreshold: 0.5, protect: [], protectCore: false, coreGrace: 0.5, pendingExpiryTurns: 2, expiry: { mode: 'call', stableTurns: 2 } }
+  // 来源先验只读一次（文件是离线预聚合的，运行期零写入）；失败 fail-open=undefined
+  let sourcePriorsCache: SourcePriors | undefined
+  let priorsLoaded = false
+  const loadPriorsOnce = (): SourcePriors | undefined => {
+    if (!priorsLoaded) {
+      priorsLoaded = true
+      try {
+        sourcePriorsCache = loadSourcePriors(cleanupConfig.sourcePrior ?? { enabled: false })
+      } catch {
+        sourcePriorsCache = undefined
+      }
+    }
+    return sourcePriorsCache
+  }
 
   // expiry.mode 校验：只有 'call' 已实现；'turn'/'ttl' 是配置位 —— 回退默认并留 warn，
   // 不静默改变行为（配置非法同样回退 'call'）。
@@ -1899,6 +2008,8 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
         state.warmup.clear()
         state.activeWarmup.clear()
         state.recentCalls.length = 0
+        state.newlyConnected.clear()
+        state.lastDecisions = undefined
         state.lastCleanupTurn = undefined
         // 调用级临时令牌随会话重置：未回结果队列丢弃（结果不会再来），
         // 否则 reset 后下一轮 pre-step 会把永不到来的 pending 重新算进 expiryDenied。

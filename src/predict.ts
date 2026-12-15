@@ -1,3 +1,4 @@
+import { sourcePrefixOf } from './source-prior.js'
 /**
  * 预测式预热（predictive warmup）—— **纯函数**，同输入同输出，无 ctx / wall clock / 随机。
  *
@@ -63,6 +64,14 @@ export type PredictWarmupOptions = {
   bigPoolThreshold?: number
   /** turn ≤ 该值算会话前期（默认 3） */
   earlyTurns?: number
+  /**
+   * 来源先验（source-prior.ts 的 Map）：来源调用率低于 sourcePriorThreshold 的
+   * 新接入工具马上会被 cleanup 判死 —— 不预热（分母口径一致）。
+   * 未提供 = 不过滤（fail-open）。
+   */
+  sourcePriors?: Map<string, number>
+  /** 先验阈值（默认 0.05） */
+  sourcePriorThreshold?: number
 }
 
 export type PredictWarmupResult = {
@@ -238,7 +247,18 @@ export function predictWarmup(input: PredictWarmupInput, options: PredictWarmupO
   const visible = new Set(visibleTools.map((tool) => tool.name))
   const universeTools = buildUniverse(pool, calls)
   const universe = new Set(universeTools.map((tool) => tool.name))
-  const hidden = universeTools.filter((tool) => !visible.has(tool.name))
+  let hidden = universeTools.filter((tool) => !visible.has(tool.name))
+  // 来源先验过滤：低先验工具会被 cleanup 直接判死，不进预热候选
+  const priors = options?.sourcePriors
+  if (priors) {
+    const priorThreshold = Math.max(0, Number(options?.sourcePriorThreshold ?? 0.05) || 0)
+    hidden = hidden.filter((tool) => {
+      const prefix = sourcePrefixOf(tool.name)
+      if (!prefix) return true // 无来源层（普通工具）：不受先验影响
+      const rate = priors.get(prefix)
+      return rate === undefined || rate >= priorThreshold
+    })
+  }
   const maxWarmup = Math.max(0, Math.floor(Number(options?.maxWarmup ?? 3)))
   const intentMap = normalizeIntentMap(options?.intentMap)
   const useTransition = options?.useTransition !== false
@@ -260,9 +280,11 @@ export function predictWarmup(input: PredictWarmupInput, options: PredictWarmupO
     })
   }
 
-  // b) 转移矩阵
+  // b) 转移矩阵（同样排除低先验工具：与 cleanup 的分母口径一致）
   if (useTransition) {
+    const priorOk = new Set(hidden.map((tool) => tool.name))
     for (const [name, info] of transitionMatches(universe, visible, calls, input?.transitionCounts)) {
+      if (!priorOk.has(name)) continue
       scored.push({ name, signal: 'b', score: info.score, reason: info.reason })
     }
   }
