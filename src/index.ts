@@ -21,6 +21,7 @@ import { createDiagnostics, tokensOfDefinition } from './diagnostics.js'
 import { planCleanup } from './cleanup.js'
 import { predictWarmup } from './predict.js'
 import { resolveThreshold } from './adaptive-threshold.js'
+import { createSchemaCache, estimateToolTokens, stableSchemaHash } from './schema-cache.js'
 import { collectHistory } from './history.js'
 import {
   createExpiryState,
@@ -481,6 +482,8 @@ type AgentState = {
   dispose?: () => void
   /** 上次编译出的 allow 集合（变了才重建，避免无谓的 tools/change 抖动） */
   applied?: string
+  /** 本次编译是否命中 schema token 缓存（诊断 JSONL 的 schemaCacheHit 字段） */
+  schemaCacheHit?: boolean
 }
 
 /** 一条被门禁接纳的群消息（FIFO 队列元素） */
@@ -587,6 +590,8 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
   }
 
   const states = new Map<string, AgentState>()
+  // schema token 增量缓存（LRU 64）：键 allow 签名，值 { tokenEstimate, schemaHash }
+  const schemaCache = createSchemaCache()
 
   // ── 群消息门禁（与 states 并列，互不干扰） ──
   const gates = new Map<string, AgentGate>()
@@ -975,7 +980,33 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       if (SELF_TOOLS.includes(name)) continue
       if (denyPatterns.some((pattern) => matchesTool(name, pattern))) allow.delete(name)
     }
-    return [...allow].sort()
+    // schema token 增量缓存：allow 签名命中且 schema 哈希未变 → 跳过逐工具估算。
+    // 缓存键零额外成本（签名 applyTo 本来就要算）；哈希保证 schema 内容变化时重算。
+    // fail-open：估算/哈希炸了不影响 allow 本身（allow 与缓存是两件事）。
+    const allowList = [...allow].sort()
+    try {
+      const agentForCache = ctx.agents?.get?.(agentId)
+      const definitions = agentForCache?.ctx?.tools?.schemas?.(agentForCache) ?? []
+      const defList = Array.isArray(definitions) ? definitions : []
+      const currentHash = stableSchemaHash(defList)
+      const cacheKey = allowList.join('\u0000')
+      const cached = schemaCache.get(cacheKey, currentHash)
+      if (cached) {
+        state.schemaCacheHit = true
+      } else {
+        state.schemaCacheHit = false
+        const allowed = new Set(allowList)
+        schemaCache.set(cacheKey, {
+          tokenEstimate: estimateToolTokens(
+            defList.filter((definition) => allowed.has(String((definition as { name?: unknown })?.name ?? ''))),
+          ),
+          schemaHash: currentHash,
+        })
+      }
+    } catch {
+      state.schemaCacheHit = false
+    }
+    return allowList
   }
 
   /** 对一个 agent 应用（或更新）restrict */
@@ -1233,7 +1264,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
    *    完整转录挂在 `agent.session.derived`（形如 `{role, content:[{type:'tool-call',id,name,...}]}`），
    *    这里优先读它，payload.messages 只作兜底。
    */
-  const recordStep = (agentId: string, payload: any): void => {
+  const recordStep = (agentId: string, payload: any, schemaCacheHit = false): void => {
     if (!diagnostics) return
     const usage = usageOf(agentId)
     const agent = payload?.agent
@@ -1286,6 +1317,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       calledThisTurn,
       callCountTotal: usage.total,
       callCounts: Object.fromEntries(usage.calls),
+      schemaCacheHit: schemaCacheHit === true,
     })
   }
 
@@ -1599,7 +1631,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       }
       if (diagnostics) {
         try {
-          recordStep(agentId, payload)
+          recordStep(agentId, payload, states.get(agentId)?.schemaCacheHit === true)
         } catch (error) {
           // fail-open：埋点炸了也绝不影响本轮请求
           ctx.logger?.warn?.(`dsh-tool-toggle: 诊断埋点失败，本轮忽略：${String(error)}`)

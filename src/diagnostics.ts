@@ -48,6 +48,11 @@ export type ToolUsageRecord = {
   callCounts: Record<string, number>
   /** 估算器标识，报告据此拒绝混口径数据 */
   estimator: string
+  /**
+   * 本次请求的 allow 签名是否命中 schema token 缓存（schema-cache.ts）。
+   * 只在汇总层消费：逐轮看「缓存到底省没省」，不参与任何判定。
+   */
+  schemaCacheHit?: boolean
 }
 
 export type DiagnosticsOptions = {

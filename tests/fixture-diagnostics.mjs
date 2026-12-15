@@ -33,13 +33,16 @@ function makeHost({ diagnostics }) {
           agentCtx.allow = undefined
         }
       },
-      view() {
+      visible() {
         const visible = new Map()
         for (const tool of tools) {
           if (agentCtx.allow && !agentCtx.allow.has(tool.name)) continue
           visible.set(tool.name, tool)
         }
-        return { visible, names: { known: new Set(tools.map((tool) => tool.name)), restrictable: new Set(tools.map((tool) => tool.name)) } }
+        return visible
+      },
+      names() {
+        return { known: new Set(tools.map((tool) => tool.name)), restrictable: new Set(tools.map((tool) => tool.name)) }
       },
       schemas(scope) {
         void scope
