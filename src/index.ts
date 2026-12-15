@@ -23,6 +23,7 @@ import { predictWarmup } from './predict.js'
 import { resolveThreshold } from './adaptive-threshold.js'
 import { createSchemaCache, estimateToolTokens, stableSchemaHash } from './schema-cache.js'
 import { loadSourcePriors, sourcePriorOf, type SourcePriors } from './source-prior.js'
+import { dashboardHandler, type DashboardRouteDeps } from './dashboard.js'
 import { collectHistory } from './history.js'
 import {
   createExpiryState,
@@ -146,8 +147,21 @@ export const Config = z.object({
       enabled: z.boolean().default(false),
       /** JSONL 落盘路径；相对路径按进程 cwd 解析 */
       path: z.string().default('diagnostics/tool-usage.jsonl'),
+      /**
+       * 可视化面板（工具 schema 节省）：Host 路由 /tool-toggle/* + 右侧栏 tab。
+       * 关闭时路由不注册（404），Browser 面板显示「未启用」。
+       */
+      dashboard: z
+        .object({
+          enabled: z.boolean().default(true),
+          /** 参考列，不参与差值（默认 11000） */
+          baselineTokens: z.number().default(11000),
+          exportFormats: z.array(z.string()).default(['md', 'json', 'html']),
+          compareEnabled: z.boolean().default(false),
+        })
+        .default({ enabled: true, baselineTokens: 11000, exportFormats: ['md', 'json', 'html'], compareEnabled: false }),
     })
-    .default({ enabled: false, path: 'diagnostics/tool-usage.jsonl' }),
+    .default({ enabled: false, path: 'diagnostics/tool-usage.jsonl', dashboard: { enabled: true, baselineTokens: 11000, exportFormats: ['md', 'json', 'html'], compareEnabled: false } }),
   /**
    * 每轮强制清理（阶段二）：**不问模型**，每轮请求组装前按
    * 「词面相关 + 时间衰减 + 保护规则」算出该卸谁，写进 `forceDenied`。
@@ -316,7 +330,17 @@ export interface PluginConfig {
   defaultDeny: string[]
   turnScoped: boolean
   ptcAware: string
-  diagnostics: { enabled: boolean; path: string }
+    diagnostics: {
+    enabled: boolean
+    path: string
+    /** 可视化面板；dashboard.enabled=false 时 Host 路由不注册（404） */
+    dashboard?: {
+      enabled?: boolean
+      baselineTokens?: number
+      exportFormats?: string[]
+      compareEnabled?: boolean
+    }
+  }
   cleanup: {
     enabled: boolean
     lookbackTurns: number
@@ -2103,6 +2127,38 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     description:
       'Alias of tool_permission. View or change which tools are exposed in THIS session: `action:"list"`; `action:"on"`/`"off"` with names/group — `scope:"turn"` (default) lasts only the current turn, `scope:"session"` until reset; `action:"policy"` for standing defaults; `action:"reset"` clears everything.',
   } as never)
+
+  // 工具节省面板：Host 侧路由（prefix /tool-toggle）。数据源只读诊断 JSONL，
+  // 不写、不触发任何工具开关；dashboard 关闭时整个路由不注册（404）。
+  // fail-open：webServer 不可用/注册抛错 → 只 warn，面板缺席但插件照常。
+  try {
+    const webServer = (ctx as unknown as { get?: (name: string) => unknown }).get?.('webServer') as
+      | { register: (route: { kind: string; path: string; handler: (req: any, res: any) => void }) => void }
+      | undefined
+    const dashboardCfg = config.diagnostics?.dashboard
+    if (webServer && dashboardCfg?.enabled !== false) {
+      const jsonlPath = config.diagnostics?.path ?? 'diagnostics/tool-usage.jsonl'
+      const routeDeps: DashboardRouteDeps = {
+        jsonlPath,
+        config: {
+          baselineTokens: dashboardCfg?.baselineTokens ?? 11000,
+          exportFormats: dashboardCfg?.exportFormats,
+          compareEnabled: dashboardCfg?.compareEnabled === true,
+          coreTools: config.coreTools ?? [],
+        },
+      }
+      webServer.register({
+        kind: 'prefix',
+        path: '/tool-toggle',
+        handler: (req, res) => {
+          dashboardHandler(req, res, { ...routeDeps, compareEnabled: dashboardCfg?.compareEnabled === true })
+        },
+      })
+      ctx.logger?.info?.('[dsh-tool-toggle] dashboard route registered: /tool-toggle')
+    }
+  } catch (error) {
+    ctx.logger?.warn?.('[dsh-tool-toggle] dashboard route registration failed: ' + String(error))
+  }
 
   ctx.logger?.info?.(
     `[dsh-tool-toggle] active — core=${config.coreTools.length} groups=${Object.keys(config.groups).length} per-turn=${config.turnScoped ? 'on' : 'off'}`,

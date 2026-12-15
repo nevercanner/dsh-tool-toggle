@@ -150,6 +150,10 @@ cleanup:                                        # 每轮强制清理（阶段二
 | `cleanup.sourcePrior.maxAgeDays` | `30` | 先验文件 mtime 超龄视为过期、忽略（fail-open） |
 | `diagnostics` JSONL `schemaCacheHit` 字段 | 自动 | 本次请求 allow 签名是否命中 schema token 缓存（汇总层消费） |
 | `diagnostics` JSONL `decision.{kept,dropped}` 字段 | 自动 | 本轮清理归因（tool + reason），tool-report 汇总 reason 占比 |
+| `diagnostics.dashboard.enabled` | `true` | 工具节省面板总开关（false → Host 路由不注册 404） |
+| `diagnostics.dashboard.baselineTokens` | `11000` | 参考列，**不参与差值**（注释写明） |
+| `diagnostics.dashboard.exportFormats` | `["md","json","html"]` | 导出格式白名单 |
+| `diagnostics.dashboard.compareEnabled` | `false` | 跨会话对比开关 |
 
 token 估算口径（v0.6.0 起）：CJK 1.5 token/字 + 其余 0.25 token/字 —— 纯英文与旧 chars/4 完全一致，中文-heavy schema 不再系统性低估。`npm run tools:report` 输出含「清理决定归因（reason 占比）」与「前缀失效比」参考列。
 
@@ -210,6 +214,29 @@ node scripts/tool-report.mjs --path diagnostics/fixture-tool-usage.jsonl
 
 输出把**死 schema 占比与 5% 阈值并排**（硬指标），工具定义 token 只作参考列；
 `--strict` 时超阈值退出码为 1，`--json` 出机器可读结果。
+
+### 工具节省面板（diagnostics.dashboard，默认开启）
+
+访问路径（Host 路由，prefix `/tool-toggle`）：
+
+- `/tool-toggle/dashboard?sessionId=<id>` —— 独立 HTML 面板（内联 CSS/JS，无外部依赖）
+- `/tool-toggle/data?sessionId=<id>` —— JSON（summary / rounds / tools / decisions）
+- `/tool-toggle/export?sessionId=<id>&format=md|json|html` —— attachment 导出（md 摘要+逐轮+明细；json 与 /data 同构；html 静态快照数据内联；PNG 不实现——浏览器打印为 PDF）
+- `/tool-toggle/compare?sessionA=<id>&sessionB=<id>` —— 跨会话对比（compareEnabled:true 时）
+
+右侧栏「工具节省」tab → iframe 指向 dashboard（只读诊断数据，不写、不触发任何工具开关；路由 404 或数据 empty → 降级文案）。
+
+#### 口径（防误读，写进导出脚注）
+
+- costClass 四类：`attributable`（继承工具，restrict/cleanup 隐藏后省下的算收益）/ `own-layer`（ops_*/dev_* 等绕过 restrict，固定成本）/ `self-tool`（tool_permission/tool_toggle，固定成本）/ `core-floor`（自适应核心集，固定成本）
+- **savedAttributableTokens** = attributable 且 status 非 visible 的工具 token 之和 —— 仅此计入收益
+- **fixedCostTokens** = ownLayer + selfTools + coreFloor，不参与节省计算
+- **baselineTokens** 仅参考列，不用于任何差值 —— 基线本身含 fixed cost，直接相减会把固定成本误算成节省
+- 与既有验收口径一致：visible 地板 = own-layer 数 + 2（固定成本地板）
+
+#### 面板截图
+
+（占位：面板 = 摘要卡片【可见/全量 · 本轮定义 token（基线仅参考）· 可归因节省 · 固定成本】+ 逐轮折线【实线定义 token / 虚线可归因节省 / 浅色带固定成本地板】+ 工具明细表【按成本类别筛选】+ 决策归因）
 
 ### 真实会话基线（`npm run tools:baseline`）
 
@@ -358,6 +385,8 @@ cleanup:
 核心候选），所以门槛不回退。这条断言随 `npm test` 一起跑。
 
 v0.6.0 全部新能力（预热 / schema 缓存 / 自适应阈值 / 来源先验 / inflight 对齐 / 决策归因 / 分脚本估算）默认关闭或零配置，`npm run verify` 全绿即总验收：matrix-threshold 短 ≤5% / 巨 ≤20% 不回退，cleanup / diagnostics / expiry 存量用例零改动全过。
+
+面板口径与 visible 地板一致（= own-layer 数 + 2）：tests/dashboard.test.mjs V5 断言 savedAttributableTokens（3 个 attributable hidden 之和）与 fixedCostTokens（own-layer + self-tool + core-floor）不相交，core-floor 计入固定成本 —— 固定成本地板不被误算成节省。
 ## 真实会话 2×2（`npm run tools:matrix`）
 
 `scripts/cleanup-matrix.mjs` 按 header 顺序重放 `planCleanup`，把 `dropThreshold × chainTurns`

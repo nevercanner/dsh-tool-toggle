@@ -1,3 +1,9 @@
+## 0.7.0
+
+- **工具节省面板（diagnostics.dashboard，默认开启）**：Host 路由 /tool-toggle/{dashboard,data,export,compare} + 右侧栏「工具节省」tab（iframe 只读）。面板把 token 节省按可归因口径拆两栏：savedAttributableTokens（attributable 且非 visible）计入收益，fixedCostTokens（own-layer + self-tool + core-floor）固定成本不参与差值；baselineTokens 仅参考列。导出 md/json/html 携带口径脚注，跨会话对比（compareEnabled）。
+- **口径**：costClass 四类（attributable/own-layer/self-tool/core-floor），每个工具必落入其一，未分类 fallback own-layer + warn；visible 地板 = own-layer 数 + 2 与既有验收一致。
+- **测试**：tests/dashboard.test.mjs 40/40（V1 空态/V2 形状双向对照/V3 关闭 404/V5 数值断言/V6 分类完整/V7 基线不参与差值/X1-X5 导出与 query 原文禁令）。
+
 ## 0.6.0
 
 - **预测式预热（cleanup.warmup，默认关闭）**：predictWarmup() 纯函数三信号（query 意图关键词 → 前缀映射 / A→B 转移共现 turn 差 ≤1 / 会话前期大池子预开核心候选），预热工具带租期（复用 expiry.stableTurns 口径），到期未调用自动回收，挂在 pre-step 已有重算点；compile 里与 pinned/explicit 同级参与 allow，forceDenied 豁免；失败 fail-open。
