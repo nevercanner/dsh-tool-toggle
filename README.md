@@ -64,6 +64,8 @@ v0.2.0 起这层开关有了「每轮默认」语义：可以让某轮**临时**
 
 预热工具有租期（默认 2 轮，复用 `cleanup.expiry.stableTurns` 口径）：到期未调用自动回收，调用过则刷新租约；回收挂在 pre-step 已有的重算点，不新造路径。预热失败 fail-open（只 warn、保持原 allow）。
 
+开启 `cleanup.sourcePrior.enabled: true` 后，tools/change 接入的新工具若来源前缀（如 `mcp__rea__`）在跨会话先验文件里的调用率低于 0.05，直接判 dropped（`reason="source-prior"`），不进打分分母 —— 巨会话里「从没被真正用过的 MCP 来源」不再占着 schema 涨分母。先验文件缺失/损坏/超 30 天 → 整个特性 fail-open 回退打分口径。
+
 ## 验收：restrict 生效的判据
 
 restrict 生效 ≠ visible 压到 2–3。判据（2026-12-10 真实会话实测定稿，替代旧的「visible=2–3」判据）：
@@ -142,7 +144,14 @@ cleanup:                                        # 每轮强制清理（阶段二
 | `cleanup.adaptiveThreshold.shortSessionTurns` | `30` | turn < 该值算短会话 |
 | `cleanup.adaptiveThreshold.giantToolPool` | `120` | 可见工具数 ≥ 该值算巨会话 |
 | `cleanup.adaptiveThreshold.giantThreshold` | `0.3` | 巨会话阈值（短会话固定 0.5） |
+| `cleanup.sourcePrior.enabled` | `false` | 来源级先验总开关（新接入 + 来源调用率 < 0.05 直接判死） |
+| `cleanup.sourcePrior.path` | `~/.dsh/tool-toggle/priors.json` | 跨会话先验文件（离线预聚合，运行时只读） |
+| `cleanup.sourcePrior.threshold` | `0.05` | 低于该来源调用率直接判 dropped（reason="source-prior"） |
+| `cleanup.sourcePrior.maxAgeDays` | `30` | 先验文件 mtime 超龄视为过期、忽略（fail-open） |
 | `diagnostics` JSONL `schemaCacheHit` 字段 | 自动 | 本次请求 allow 签名是否命中 schema token 缓存（汇总层消费） |
+| `diagnostics` JSONL `decision.{kept,dropped}` 字段 | 自动 | 本轮清理归因（tool + reason），tool-report 汇总 reason 占比 |
+
+token 估算口径（v0.6.0 起）：CJK 1.5 token/字 + 其余 0.25 token/字 —— 纯英文与旧 chars/4 完全一致，中文-heavy schema 不再系统性低估。`npm run tools:report` 输出含「清理决定归因（reason 占比）」与「前缀失效比」参考列。
 
 ### 会话中途接入的工具（`tools/change` 同步）
 
@@ -347,6 +356,8 @@ cleanup:
 重跑死 schema 占比断言：≤5% 且非 core 死 schema 归零 —— 与预热关闭时同档。三个信号在
 默认配置下都不新增死工具（intentMap 默认为空、转移信号只预热调用过的工具、阶段信号只预热
 核心候选），所以门槛不回退。这条断言随 `npm test` 一起跑。
+
+v0.6.0 全部新能力（预热 / schema 缓存 / 自适应阈值 / 来源先验 / inflight 对齐 / 决策归因 / 分脚本估算）默认关闭或零配置，`npm run verify` 全绿即总验收：matrix-threshold 短 ≤5% / 巨 ≤20% 不回退，cleanup / diagnostics / expiry 存量用例零改动全过。
 ## 真实会话 2×2（`npm run tools:matrix`）
 
 `scripts/cleanup-matrix.mjs` 按 header 顺序重放 `planCleanup`，把 `dropThreshold × chainTurns`

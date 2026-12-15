@@ -4,6 +4,10 @@
 - **schema token 增量缓存（默认开启）**：compile() 对 allow 签名做 LRU 64 缓存，命中跳过逐工具估算；schemaHash（投影 + 排序键 + sha256）变化才重算。诊断 JSONL 增字段 schemaCacheHit。
 - **自适应 dropThreshold（cleanup.adaptiveThreshold，默认关闭）**：resolveThreshold() 纯函数，短会话（turn < 30 且工具数 < 120）用 0.5、巨会话用 giantThreshold（默认 0.3）；关闭时恒返回配置值。
 - **前缀失效指标**：tool-report 汇总层新增 prefixInvalidations / 记录数（allow 签名变化次数），JSON 与文本输出都有，不改 JSONL 行结构。
+- **来源级先验（cleanup.sourcePrior，默认关闭）**：新接入工具若来源前缀调用率 < 0.05（跨会话 priors.json，运行时只读、缺失/超龄 fail-open）直接判 dropped（reason="source-prior"），不进打分分母 —— 巨会话死 schema 的结构性来源被点名处理。
+- **cleanup/expiry 在用口径对齐**：cleanup 的 inflight 保护 = history.pending ∪ expiry 队列 active callId 工具，callId 生命周期表达的「结果未回」不再漏保护。
+- **决策归因字段**：diagnostics 每行 decision.{kept,dropped}[].{tool,reason}，reason 枚举复用六级保护规则 + score + source-prior；tool-report 汇总输出各 reason 占比。
+- **CJK/ASCII 分脚本估算**：estimateTokens 改按脚本分类（CJK 1.5/字 + ASCII 0.25/字），纯英文与旧 chars/4 完全一致，中文-heavy schema 不再系统性低估。
 - **测试**：新增 predict（30）/ adaptive-threshold（15）/ schema-cache（19）三套契约用例；npm test 全绿，matrix 门槛（短 ≤5% / 巨 ≤20%）不回退；顺带修复 fixture-diagnostics 的 0.3.0 mock 迁移遗漏。
 
 ## 0.5.23
