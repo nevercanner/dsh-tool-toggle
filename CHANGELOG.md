@@ -1,3 +1,6 @@
+## 0.5.23
+
+- **工具图注入修复**：section 调用从裸字符串改为具名对象（name + text），与宿主 API（dsh-genui / dsh-tencent-docs 同款）一致——v0.5.22 传裸字符串被宿主静默跳过，工具图段从未渲染；模型不知道工具可开关的根因即此。
 ## [0.5.14] - 2026-12-10
 
 ### 修复：tool_permission 的 names/allow/deny 字符串入参按字符拆分
