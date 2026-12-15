@@ -20,7 +20,7 @@ import z from '@deepseek-ai/schemastery'
 import { createDiagnostics, tokensOfDefinition } from './diagnostics.js'
 import { planCleanup } from './cleanup.js'
 import { predictWarmup } from './predict.js'
-// import { resolveThreshold } from './adaptive-threshold.js' // feat(adaptive-threshold) 提交恢复
+import { resolveThreshold } from './adaptive-threshold.js'
 import { collectHistory } from './history.js'
 import {
   createExpiryState,
@@ -1427,8 +1427,15 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       return lowered.includes(name.toLowerCase()) || (short.length >= 4 && lowered.includes(short.toLowerCase()))
     })
 
-    // 自适应阈值（默认关闭）：接线在 feat(adaptive-threshold) 提交落地
-    const dropThreshold = cleanupConfig.dropThreshold
+    // 自适应阈值（默认关闭）：短会话 0.5 / 巨会话 giantThreshold；关闭时恒返回配置值
+    const adaptive = cleanupConfig.adaptiveThreshold
+    const dropThreshold = adaptive?.enabled === true
+      ? resolveThreshold(
+          { ...adaptive, dropThreshold: cleanupConfig.dropThreshold },
+          turn,
+          known.size,
+        )
+      : cleanupConfig.dropThreshold
 
     // ── 预测式预热（cleanup.warmup，默认关闭）：在 planCleanup 之前算 ──
     // 候选宇宙 = 已知工具全表（known − SELF）；「未 visible」= 不在当前放行集里。
