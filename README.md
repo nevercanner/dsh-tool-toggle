@@ -149,6 +149,8 @@ cleanup:                                        # 每轮强制清理（阶段二
 | `cleanup.sourcePrior.threshold` | `0.05` | 低于该来源调用率直接判 dropped（reason="source-prior"） |
 | `cleanup.sourcePrior.maxAgeDays` | `30` | 先验文件 mtime 超龄视为过期、忽略（fail-open） |
 | `diagnostics` JSONL `schemaCacheHit` 字段 | 自动 | 本次请求 allow 签名是否命中 schema token 缓存（汇总层消费） |
+| `diagnostics` JSONL `cacheTrimReason` 字段 | 自动 | 本轮裁剪判定原因：`stable` / `insufficient-data` / `below-threshold`（区分「没触发」与「触发了但没省」） |
+| `diagnostics` JSONL `interruptEventProbed` 字段 | 自动 | 中断探测位命中的事件名；`null` = 宿主不认任何候选名（诚实降级，区别于「没中断」） |
 | `diagnostics` JSONL `decision.{kept,dropped}` 字段 | 自动 | 本轮清理归因（tool + reason），tool-report 汇总 reason 占比 |
 | `diagnostics.dashboard.enabled` | `true` | 工具节省面板总开关（false → Host 路由不注册 404） |
 | `diagnostics.dashboard.baselineTokens` | `11000` | 参考列，**不参与差值**（注释写明） |
@@ -406,6 +408,8 @@ cleanup:
 v0.6.0 全部新能力（预热 / schema 缓存 / 自适应阈值 / 来源先验 / inflight 对齐 / 决策归因 / 分脚本估算）默认关闭或零配置，`npm run verify` 全绿即总验收：matrix-threshold 短 ≤5% / 巨 ≤20% 不回退，cleanup / diagnostics / expiry 存量用例零改动全过。
 
 v0.7.2 优化批（33/35/38/39/43/48）回归断言（新增 5 个测试文件，随 `npm test` 跑）：`cache-aware`——同输入同输出、命中率数据不足 fail-open 走稳定阈值，默认关闭时门槛不回退；`transient-source`——同来源同轮去重、跨轮累计、达阈值全 drop、无来源前缀不受影响；`interrupt`——返回清掉条目数、空队列 0、纯函数不改入参（实际清空由调用方执行，探测位缺失时降级为 no-op）；`compaction-reconcile`——无变化/compaction 桶/plugin 桶/unattributed 四桶归因确定性；`doc-check`——正例（README 与代码常量一致）exit 0、反例（README 缺配置默认值）exit 1 指出漂移。own-layer 用量与失效归因只在 tool-report 汇总层输出，零行为影响。
+
+v0.8.1 观测补强（零行为变化）：`resolveTrimMode` 返回 `reason`（stable / insufficient-data / below-threshold），写进 JSONL `cacheTrimReason`——面板能区分「开关关闭/命中率高所以没触发」与「数据不足 fail-open」；中断探测位命中的事件名写进 JSONL `interruptEventProbed`，宿主不认任何候选名时记 warn——「猜错了」可见，区别于「没中断」。
 
 v0.7.1 优化批（13-17/19/21/23-25/28/30-32）：tools/change 撤下即 deny、list 报剩余驻留期（inflight/expiryRetentionLeft 分开命名）、turn 跳变 warn、两套 pending 键启动校验、restrict 抛错根因可见化、转移矩阵在线学习（0.9 衰减）、intentMap 外部文件、二阶自适应滞回、前缀失效指标进 cleanup-projection、priors.mjs 离线聚合、verify:thresholds 快速通道、graphVersion、JSONL schemaVersion、prepublish.mjs 发布前三检。
 

@@ -54,6 +54,14 @@ test('resolveTrimMode：数据不足（undefined）→ 稳定（fail-open）', (
   const mode = resolveTrimMode({ enabled: true, minHitRate: 0.5 }, undefined, 0.5)
   assert.equal(mode.mode, 'stable')
   assert.equal(mode.dropThreshold, 0.5)
+  assert.equal(mode.reason, 'insufficient-data')
+})
+
+test('resolveTrimMode：reason 三态区分（观测补强，零行为变化）', () => {
+  assert.equal(resolveTrimMode(undefined, 0.0, 0.5).reason, 'stable')
+  assert.equal(resolveTrimMode({ enabled: true, minHitRate: 0.5 }, 0.8, 0.5).reason, 'stable')
+  assert.equal(resolveTrimMode({ enabled: true, minHitRate: 0.5 }, undefined, 0.5).reason, 'insufficient-data')
+  assert.equal(resolveTrimMode({ enabled: true, minHitRate: 0.5 }, 0.2, 0.5).reason, 'below-threshold')
 })
 
 test('确定性：同输入同输出', () => {

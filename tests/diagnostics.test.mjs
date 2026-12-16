@@ -139,6 +139,8 @@ try {
   check('2 累计调用次数为 1', record.callCountTotal === 1, String(record.callCountTotal))
   check('2 只存 query 长度与哈希', record.queryLen > 0 && /^[0-9a-f]{16}$/.test(record.queryHash))
   check('2 不存 query 原文', !JSON.stringify(record).includes('怎么配合'))
+  // 39 观测补强：探测命中的事件名写进 JSONL（fake host 认第一个候选名）
+  check('2 中断探测位写入 JSONL', record.interruptEventProbed === 'agent/killed', String(record.interruptEventProbed))
 
   // 真实宿主契约：payload.messages 恒为空，转录在 agent.session.derived
   const derivedHost = makeHost()

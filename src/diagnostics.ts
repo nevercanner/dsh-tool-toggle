@@ -66,6 +66,17 @@ export type ToolUsageRecord = {
    * undefined/false = 旧记录或未探测（汇总层按 unattributed 处理）。
    */
   compactionThisTurn?: boolean
+  /**
+   * 本轮裁剪模式判定原因（33 观测补强）：stable = 维持保守是主动选择；
+   * insufficient-data = 开关开着但签名不足 2 条（fail-open 走稳定）；
+   * below-threshold = 命中率过低切激进。undefined = 未跑过 cleanup。
+   */
+  cacheTrimReason?: 'stable' | 'insufficient-data' | 'below-threshold'
+  /**
+   * 中断探测位命中的事件名（39 观测补强）：命中哪个名字一目了然；
+   * null = 探测过但宿主不认任何候选名（诚实降级，不是「没中断」）。
+   */
+  interruptEventProbed?: string | null
   /** JSONL schema 版本（31）：字段演进时消费方按版本分支 */
   schemaVersion?: number
   /**

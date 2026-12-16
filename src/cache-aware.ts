@@ -44,6 +44,13 @@ export type TrimMode = {
   dropThreshold: number
   /** 参与判定的命中率；undefined = 数据不足，按稳定模式处理 */
   hitRate: number | undefined
+  /**
+   * 判定原因（纯观测，让面板区分「没触发」和「触发了但没省」）：
+   * - stable：开关关闭，或命中率不低于 minHitRate —— 维持保守是主动选择
+   * - insufficient-data：开关开着但签名不足 2 条 —— fail-open 走稳定
+   * - below-threshold：命中率低于 minHitRate —— 切激进模式
+   */
+  reason: 'stable' | 'insufficient-data' | 'below-threshold'
 }
 
 /**
@@ -56,14 +63,18 @@ export function resolveTrimMode(
   currentThreshold: number,
 ): TrimMode {
   if (config?.enabled !== true) {
-    return { mode: 'stable', dropThreshold: currentThreshold, hitRate }
+    return { mode: 'stable', dropThreshold: currentThreshold, hitRate, reason: 'stable' }
   }
-  if (hitRate === undefined || hitRate >= Math.max(0, Number(config.minHitRate ?? 0.5) || 0)) {
-    return { mode: 'stable', dropThreshold: currentThreshold, hitRate }
+  if (hitRate === undefined) {
+    return { mode: 'stable', dropThreshold: currentThreshold, hitRate, reason: 'insufficient-data' }
+  }
+  if (hitRate >= Math.max(0, Number(config.minHitRate ?? 0.5) || 0)) {
+    return { mode: 'stable', dropThreshold: currentThreshold, hitRate, reason: 'stable' }
   }
   return {
     mode: 'aggressive',
     dropThreshold: Math.min(1, Math.max(0, Number(config.aggressiveThreshold ?? 0.35) || 0)),
     hitRate,
+    reason: 'below-threshold',
   }
 }

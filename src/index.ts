@@ -628,6 +628,8 @@ type AgentState = {
   schemaCacheHit?: boolean
   /** 本轮是否命中宿主压缩事件（43 对账；探测位，默认 false） */
   compactionThisTurn?: boolean
+  /** 本轮裁剪模式判定原因（33 观测：stable / insufficient-data / below-threshold） */
+  trimReason?: 'stable' | 'insufficient-data' | 'below-threshold'
 }
 
 /** 一条被门禁接纳的群消息（FIFO 队列元素） */
@@ -941,7 +943,10 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
    * 39 探测位：会话中断事件（kill/abort/close 候选名）。宿主暴露哪个就命中哪个 ——
    * 命中即清空 inflight 队列（pending/denied），allow 集合保持最后一次成功施加
    * 的状态（fail-open：会话断了但可见性不抖）。探测不到时走降级路径（驻留期兜底）。
+   * interruptEventName：第一个注册成功的候选名进诊断 JSONL（让「猜错了」可见，
+   * 区别于「没中断」——与任务 48 的漂移检测同一思路）。
    */
+  let interruptEventName: string | null = null
   for (const event of ['agent/killed', 'session/interrupted', 'agent/interrupted', 'session/aborted', 'agent/aborted']) {
     try {
       ctx.on(event, (payload: any) => {
@@ -959,7 +964,11 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
           void cleared
         } catch { /* fail-open：队列清理失败不影响其余状态 */ }
       })
+      if (interruptEventName === null) interruptEventName = event
     } catch { /* 宿主不认这个事件名：静默跳过（降级路径） */ }
+  }
+  if (interruptEventName === null) {
+    try { ctx.logger?.warn?.('dsh-tool-toggle: 中断事件探测未命中任何候选名（降级为驻留期兜底）') } catch { /* 观测失败不影响运行 */ }
   }
 
   /**
@@ -1551,6 +1560,10 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       tokenSource: 'estimate',
       // 43：压缩事件探测位 —— 命中宿主压缩事件时 true；未探测恒 false（诚实降级）
       compactionThisTurn: states.get(agentId)?.compactionThisTurn === true,
+      // 33 观测补强：本轮裁剪判定原因（stable / insufficient-data / below-threshold）
+      cacheTrimReason: states.get(agentId)?.trimReason,
+      // 39 观测补强：探测命中的中断事件名；null = 宿主不认任何候选名（诚实降级）
+      interruptEventProbed: interruptEventName,
       schemaVersion: SCHEMA_VERSION,
       // D3 fail-open：decision 生成失败不影响旧字段写入（JSONL 照常落盘）
       ...((() => {
@@ -1740,10 +1753,14 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       : cleanupConfig.dropThreshold
     // 33：缓存命中率分叉 —— 命中率（allow 签名相邻不变占比）过低时允许更激进裁剪。
     // fail-open：数据不足（<2 条签名）resolveTrimMode 走稳定模式，阈值原样。
-    if (cleanupConfig.cacheAware?.enabled === true) {
+    // always 算（resolveTrimMode 内部判 enabled）：判定原因进诊断 JSONL，
+    // 让面板区分「没触发」和「触发了但没省」。
+    try {
       const hitRate = computeCacheHitRate(state.allowSignatures, cleanupConfig.cacheAware?.windowTurns ?? 10)
-      dropThreshold = resolveTrimMode(cleanupConfig.cacheAware, hitRate, dropThreshold).dropThreshold
-    }
+      const trim = resolveTrimMode(cleanupConfig.cacheAware ?? {}, hitRate, dropThreshold)
+      dropThreshold = trim.dropThreshold
+      state.trimReason = trim.reason
+    } catch { /* fail-open：命中率统计失败保持上一轮判定，阈值原样 */ }
 
     // 来源级先验（cleanup.sourcePrior，默认关闭）：新接入 + 来源调用率低 → 直接判 dropped。
     // priors 文件缺失/损坏/超龄 → loadPriorsOnce 返回 undefined → 整段跳过（fail-open 回退打分）。
