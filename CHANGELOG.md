@@ -1,3 +1,11 @@
+## 0.7.1
+
+- **机制缝隙修补**：tools/change 撤下工具立即从 allow 删除（不等 cleanup）；list 报 inflightRetentionLeft / expiryRetentionLeft（两个 pending 键分开命名）；turn 跳变（fork/重放）warn 可见化；两套 pending 键都显式设置且不等时启动 warn；restrict 抛错 warn 带 allow 全名单（根因可 grep）。
+- **预测升级**：转移矩阵在线学习（会话内 A→B 共现，0.9 衰减，确定性）；intentMap 外部文件（intentMapPath，改词表不用重编译）；二阶自适应阈值（连续 N 轮观测死 schema 占比 → 放宽/收紧，滞回防振荡）。
+- **观测补盲**：cleanup-projection 输出前缀失效比（allow 签名变化次数 / 记录数）；scripts/priors.mjs 跨会话来源先验离线聚合（任务 10 数据前提）。
+- **工程卫生**：npm run verify:thresholds（matrix+predict 门槛快速通道）；工具图段附 graphVersion；JSONL 每行 schemaVersion；scripts/prepublish.mjs 发布前三检（远端可达 / gh-proxy / tag 绑 Release）。
+- **测试**：tests/refine.test.mjs 20/20（13-17/19/21/23-25/30-31 契约）。
+
 ## 0.7.0
 
 - **工具节省面板（diagnostics.dashboard，默认开启）**：Host 路由 /tool-toggle/{dashboard,data,export,compare} + 右侧栏「工具节省」tab（iframe 只读）。面板把 token 节省按可归因口径拆两栏：savedAttributableTokens（attributable 且非 visible）计入收益，fixedCostTokens（own-layer + self-tool + core-floor）固定成本不参与差值；baselineTokens 仅参考列。导出 md/json/html 携带口径脚注，跨会话对比（compareEnabled）。

@@ -23,6 +23,9 @@ export type ToolTokenEntry = {
   estimatedDefinitionTokens: number
 }
 
+/** JSONL schema 版本（31：字段演进时消费方 tool-report 按版本分支；未知版本按 1 处理） */
+export const SCHEMA_VERSION = 1
+
 /** 一行 JSONL：一次请求（一步）的完整画像 */
 export type ToolUsageRecord = {
   /** 写入时刻（ms）。清理逻辑不许读 wall clock，但诊断排序需要时间戳 */
@@ -53,6 +56,8 @@ export type ToolUsageRecord = {
    * 只在汇总层消费：逐轮看「缓存到底省没省」，不参与任何判定。
    */
   schemaCacheHit?: boolean
+  /** JSONL schema 版本（31）：字段演进时消费方按版本分支 */
+  schemaVersion?: number
   /**
    * 本轮清理的决定归因（cleanup 保护规则 + score + source-prior）。
    * kept/dropped 各条目 {tool, reason}；只在汇总层消费（tool-report 的 reason 占比），

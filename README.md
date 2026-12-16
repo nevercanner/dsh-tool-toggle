@@ -154,6 +154,9 @@ cleanup:                                        # 每轮强制清理（阶段二
 | `diagnostics.dashboard.baselineTokens` | `11000` | 参考列，**不参与差值**（注释写明） |
 | `diagnostics.dashboard.exportFormats` | `["md","json","html"]` | 导出格式白名单 |
 | `diagnostics.dashboard.compareEnabled` | `false` | 跨会话对比开关 |
+| `cleanup.warmup.intentMapPath` | 未设 | 意图词表外部文件（~/ 展开；改词表不用重编译） |
+| `cleanup.adaptiveThreshold.secondOrder` | 默认开 | 二阶校准：连续 N 轮观测死 schema 占比 → 阈值放宽/收紧（滞回防振荡） |
+| `cleanup.sourcePrior.priorPath` | 等价 path | priors.json 路径（任务书配置名） |
 
 token 估算口径（v0.6.0 起）：CJK 1.5 token/字 + 其余 0.25 token/字 —— 纯英文与旧 chars/4 完全一致，中文-heavy schema 不再系统性低估。`npm run tools:report` 输出含「清理决定归因（reason 占比）」与「前缀失效比」参考列。
 
@@ -389,6 +392,8 @@ cleanup:
 核心候选），所以门槛不回退。这条断言随 `npm test` 一起跑。
 
 v0.6.0 全部新能力（预热 / schema 缓存 / 自适应阈值 / 来源先验 / inflight 对齐 / 决策归因 / 分脚本估算）默认关闭或零配置，`npm run verify` 全绿即总验收：matrix-threshold 短 ≤5% / 巨 ≤20% 不回退，cleanup / diagnostics / expiry 存量用例零改动全过。
+
+v0.7.1 优化批（13-17/19/21/23-25/28/30-32）：tools/change 撤下即 deny、list 报剩余驻留期（inflight/expiryRetentionLeft 分开命名）、turn 跳变 warn、两套 pending 键启动校验、restrict 抛错根因可见化、转移矩阵在线学习（0.9 衰减）、intentMap 外部文件、二阶自适应滞回、前缀失效指标进 cleanup-projection、priors.mjs 离线聚合、verify:thresholds 快速通道、graphVersion、JSONL schemaVersion、prepublish.mjs 发布前三检。
 
 面板口径与 visible 地板一致（= own-layer 数 + 2）：tests/dashboard.test.mjs V5 断言 savedAttributableTokens（3 个 attributable hidden 之和）与 fixedCostTokens（own-layer + self-tool + core-floor）不相交，core-floor 计入固定成本 —— 固定成本地板不被误算成节省。
 ## 真实会话 2×2（`npm run tools:matrix`）

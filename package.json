@@ -1,6 +1,6 @@
 {
   "name": "dsh-tool-toggle",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "DSH 会话内工具权限开关：每轮可指定默认允许/禁止哪些工具，临时打开的工具轮末自动回收，隐藏即从 schema 移除省 token",
   "type": "module",
   "main": "./lib/index.js",
@@ -72,14 +72,17 @@
     "build": "npm run build:node && npm run build:client",
     "build:node": "node scripts/tsc.mjs -p tsconfig.json",
     "check": "node scripts/tsc.mjs -p tsconfig.json --noEmit",
-    "test": "node tests/gate.test.mjs && node tests/diagnostics.test.mjs && node tests/cleanup.test.mjs && node tests/history.test.mjs && node tests/expiry.test.mjs && node tests/predict.test.mjs && node tests/adaptive-threshold.test.mjs && node tests/schema-cache.test.mjs && node tests/tokenize.test.mjs && node tests/source-prior.test.mjs && node tests/inflight-align.test.mjs && node tests/decision-attribution.test.mjs && node tests/dashboard.test.mjs && node tests/cleanup-matrix.test.mjs && node tests/matrix-threshold.test.mjs && node tests/known-sync.test.mjs && node tests/real-session-baseline.test.mjs && node tests/graph.test.mjs",
+    "test": "node tests/gate.test.mjs && node tests/diagnostics.test.mjs && node tests/cleanup.test.mjs && node tests/history.test.mjs && node tests/expiry.test.mjs && node tests/predict.test.mjs && node tests/adaptive-threshold.test.mjs && node tests/schema-cache.test.mjs && node tests/tokenize.test.mjs && node tests/source-prior.test.mjs && node tests/inflight-align.test.mjs && node tests/decision-attribution.test.mjs && node tests/dashboard.test.mjs && node tests/refine.test.mjs && node tests/cleanup-matrix.test.mjs && node tests/matrix-threshold.test.mjs && node tests/known-sync.test.mjs && node tests/real-session-baseline.test.mjs && node tests/graph.test.mjs",
     "verify": "npm run check && npm test",
     "tools:report": "node scripts/tool-report.mjs",
     "tools:fixture": "node tests/fixture-diagnostics.mjs",
     "tools:projection": "node scripts/cleanup-projection.mjs",
     "tools:baseline": "node scripts/real-session-baseline.mjs",
     "tools:matrix": "node scripts/cleanup-matrix.mjs",
-    "build:client": "node scripts/build-client.mjs"
+    "build:client": "node scripts/build-client.mjs",
+    "verify:thresholds": "node tests/matrix-threshold.test.mjs && node tests/predict.test.mjs",
+    "priors": "node scripts/priors.mjs",
+    "prepublish": "node scripts/prepublish.mjs"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

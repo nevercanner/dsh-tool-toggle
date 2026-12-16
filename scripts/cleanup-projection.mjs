@@ -39,6 +39,7 @@ let requests = 0
 let peakTokens = 0
 let sumTokens = 0
 
+const records = []
 for (const line of readFileSync(path, 'utf8').split('\n')) {
   if (!line.trim()) continue
   let record
@@ -47,6 +48,7 @@ for (const line of readFileSync(path, 'utf8').split('\n')) {
   } catch {
     continue
   }
+  records.push(record)
   requests += 1
   const enabled = Array.isArray(record.enabledTools) ? record.enabledTools : []
   const total = Number(record.toolDefinitionTokens ?? 0)
@@ -66,6 +68,20 @@ for (const line of readFileSync(path, 'utf8').split('\n')) {
 const all = [...tools.values()]
 const sum = (list) => list.reduce((total, tool) => total + tool.tokens, 0)
 const pct = (part, whole) => (whole === 0 ? '0.00' : ((part / whole) * 100).toFixed(2))
+
+// 19. 前缀失效指标：相邻记录间 allow 签名（enabledTools 工具名排序 join）变化次数 / 总轮数
+// —— 「稳定 > 裁剪」设计取舍的量化：频繁改工具集 = 前缀缓存抖动。
+let prefixInvalidations = 0
+let prefixPrev
+let dataTurns = 0
+for (const record of records) {
+  const signature = Array.isArray(record?.enabledTools)
+    ? record.enabledTools.map((entry) => entry?.name).filter(Boolean).sort().join("\0")
+    : ""
+  if (prefixPrev !== undefined && prefixPrev !== signature) prefixInvalidations += 1
+  prefixPrev = signature
+  dataTurns += 1
+}
 
 const beforeTokens = sum(all)
 const deadBefore = all.filter((tool) => !tool.called)
@@ -113,5 +129,6 @@ for (const row of rows) {
     + String(row.savedPct).padStart(8),
   )
 }
+console.log('前缀失效比：' + prefixInvalidations + '/' + dataTurns + ' = ' + (dataTurns === 0 ? '0.00' : ((prefixInvalidations / dataTurns) * 100).toFixed(2)) + '%（allow 签名变化次数 / 记录数 —— 频繁改工具集 = 前缀缓存抖动）')
 console.log('\n口径说明：chars/4 估算，中文偏低；「用过」= callCountTotal>0，比真实清理（lookback 衰减）更宽松，')
 console.log('所以真实清理后的集合 ≤ 上表，节省只会更多。死 schema 硬指标看「死token%」列，阈值 5%。')

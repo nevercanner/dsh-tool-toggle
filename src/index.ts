@@ -15,9 +15,12 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { createHash } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { resolve } from 'node:path'
 import z from '@deepseek-ai/schemastery'
-import { createDiagnostics, tokensOfDefinition } from './diagnostics.js'
+import { createDiagnostics, tokensOfDefinition, SCHEMA_VERSION, type ToolUsageRecord } from './diagnostics.js'
 import { planCleanup, type CleanupDecision } from './cleanup.js'
 import { predictWarmup } from './predict.js'
 import { resolveThreshold } from './adaptive-threshold.js'
@@ -229,6 +232,8 @@ export const Config = z.object({
           intentMap: z.dict(z.array(z.string())).default({}),
           /** 是否启用转移矩阵信号（callHistory 里 A→B 共现，turn 差 ≤ 1） */
           useTransition: z.boolean().default(true),
+          /** 意图词表外部文件（~/ 展开；改词表不用重编译插件） */
+          intentMapPath: z.string().default(''),
         })
         .default({ enabled: false, maxWarmup: 3, intentMap: {}, useTransition: true }),
       /**
@@ -244,6 +249,17 @@ export const Config = z.object({
           giantToolPool: z.number().default(120),
           /** 巨会话阈值（与短会话的 0.5 对照） */
           giantThreshold: z.number().min(0).max(1).default(0.3),
+          /** 25. 二阶校准：连续 N 轮观测占比达标 → 阈值放宽/收紧（滞回防振荡） */
+          secondOrder: z
+            .object({
+              enabled: z.boolean().default(true),
+              rounds: z.number().default(3),
+              relaxBelow: z.number().min(0).max(1).default(0.05),
+              tightenAbove: z.number().min(0).max(1).default(0.2),
+              relaxedThreshold: z.number().min(0).max(1).default(0.6),
+              tightenedThreshold: z.number().min(0).max(1).default(0.25),
+            })
+            .default({ enabled: true, rounds: 3, relaxBelow: 0.05, tightenAbove: 0.2, relaxedThreshold: 0.6, tightenedThreshold: 0.25 }),
         })
         .default({ enabled: false, shortSessionTurns: 30, giantToolPool: 120, giantThreshold: 0.3 }),
       /**
@@ -356,7 +372,8 @@ export interface PluginConfig {
       maxWarmup?: number
       intentMap?: Record<string, string[]>
       useTransition?: boolean
-      /** 预热租期（轮）；缺省复用 cleanup.expiry.stableTurns（默认 2） */
+      /** 意图词表外部文件（~/ 展开） */
+      intentMapPath?: string
       stableTurns?: number
     }
     /** 自适应 dropThreshold；默认关闭 */
@@ -365,6 +382,14 @@ export interface PluginConfig {
       shortSessionTurns?: number
       giantToolPool?: number
       giantThreshold?: number
+      secondOrder?: {
+        enabled?: boolean
+        rounds?: number
+        relaxBelow?: number
+        tightenAbove?: number
+        relaxedThreshold?: number
+        tightenedThreshold?: number
+      }
     }
     /** 来源级先验；默认关闭 */
     sourcePrior?: { enabled?: boolean; path?: string; threshold?: number; maxAgeDays?: number }
@@ -509,6 +534,11 @@ type AgentState = {
   /** 最近调用的滚动窗口（predictWarmup 的 callHistory 输入，cap 128） */
   recentCalls: Array<{ tool: string; turn: number }>
   /**
+   * 23. 转移矩阵在线学习：A→B 共现（turn 差 ≤1）会话内增量更新（带 0.9 衰减），
+   * 确定性（无随机）—— 预热随会话自我校准。
+   */
+  transitionCounts: Map<string, Map<string, number>>
+  /**
    * 新接入工具（tools/change 冲刷时记录）→ 首次被 cleanup 看见的轮次。
    * 轮次差 ≤ 1 且来源先验 < 0.05 → 直接判 dropped（source-prior），不进打分分母。
    * 值 0 = 已接入但还没被 cleanup 看见过（轮次未知）。
@@ -516,6 +546,12 @@ type AgentState = {
   newlyConnected: Map<string, number>
   /** 最近一轮的清理决定（含 source-prior 合成条目）：诊断归因字段的数据源 */
   lastDecisions?: Array<{ name: string; reason: string; action: 'keep' | 'drop' }>
+  /** 15. turn 跳变（fork/重放）：age 打分失真，矩阵脚本单独标记 */
+  turnJumped?: boolean
+  /** 25. 最近观测死 schema 占比序列（二阶自适应滞回输入） */
+  deadRatioHistory?: number[]
+  /** 25. 上一轮 plan 的全部决定（二阶校准输入） */
+  lastPlanDecisions?: CleanupDecision[]
   /** 每工具调用画像，清理打分用（与 diagnostics 无关，关掉埋点也照常维护） */
   usage: Map<string, { lastUsedTurn?: number; count: number }>
   /** session.log 已处理到的 seq（增量扫描，避免每轮重扫全部事件） */
@@ -1076,7 +1112,12 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       state.dispose = agent.ctx.tools.restrict({ allow })
       state.applied = signature
     } catch (error) {
-      ctx.logger?.warn?.(`[dsh-tool-toggle] restrict failed for ${agentId}: ${String(error)}`)
+      // 17. restrict 抛错（allow 含宿主不认识的继承工具名）→ 整块 allow 失效。
+      // 可见化：把「插件装着但零效果」的根因变成可 grep 的日志（allow 全名单）。
+      ctx.logger?.warn?.(
+        '[dsh-tool-toggle] restrict failed for ' + agentId + ' — allow 全部失效: ' +
+        allow.join(',') + ' — ' + String(error),
+      )
     }
   }
 
@@ -1099,6 +1140,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
         warmup: new Map<string, number>(),
         activeWarmup: new Set<string>(),
         recentCalls: [],
+        transitionCounts: new Map<string, Map<string, number>>(),
         newlyConnected: new Map<string, number>(),
         usage: new Map<string, { lastUsedTurn?: number; count: number }>(),
         /** 同上：cursor 的语义是「已消费到的最大 seq」，起点 -1 才与 seq>cursor 的增量判定自洽 */
@@ -1135,6 +1177,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     rebuilt: 0,
     dirtyReplays: 0,
     syncingEvents: 0,
+    removedSyncs: 0,
   }
   let flushScheduled = false
   let syncing = false
@@ -1144,6 +1187,20 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     knownSync.viewCalls += 1
     const state = states.get(agentId)
     if (!state) return
+    // 13. 撤下事件：known 里消失的工具立即从 allow 删除（不等下一轮 cleanup），
+    // 消除「面板关了、schema 里还在」的微任务窗口。extra（会话级）与 turnExtra（本轮）都清。
+    try {
+      const knownNow = knownOf(agentId)
+      const removed = (state.applied ?? '').split('\u0000').filter((name) => name !== '' && !knownNow.has(name) && !SELF_TOOLS.includes(name))
+      for (const name of removed) {
+        state.extra.delete(name)
+        state.turnExtra.delete(name)
+      }
+      if (removed.length > 0) {
+        knownSync.removedSyncs += 1
+        ctx.logger?.info?.('dsh-tool-toggle: tools removed at sync names=' + removed.join(','))
+      }
+    } catch { /* 观测失败不影响同步本身 */ }
     // 新接入工具（known 里出现、上次 applied allow 里没有的）→ 记进 newlyConnected，
     // cleanup 首次看见时分配轮次；来源先验判死只对「差 ≤1 轮的新接入」生效。
     try {
@@ -1381,11 +1438,12 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       callCountTotal: usage.total,
       callCounts: Object.fromEntries(usage.calls),
       schemaCacheHit: schemaCacheHit === true,
+      schemaVersion: SCHEMA_VERSION,
       // D3 fail-open：decision 生成失败不影响旧字段写入（JSONL 照常落盘）
-      ...(() => {
+      ...((() => {
         try {
           const lastDecisions = states.get(agentId)?.lastDecisions
-          return lastDecisions
+          const decision = lastDecisions
             ? {
                 decision: {
                   kept: lastDecisions.filter((entry) => entry.action === 'keep').map((entry) => ({ tool: entry.name, reason: entry.reason })),
@@ -1393,10 +1451,11 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
                 },
               }
             : {}
+          return decision
         } catch {
           return {}
         }
-      })(),
+      })() as Partial<ToolUsageRecord>),
     })
   }
 
@@ -1473,6 +1532,12 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
    */
   const resolveTurn = (state: AgentState, payload: any): number => {
     const hostTurn = typeof payload?.turn === 'number' ? payload.turn : 0
+    // 15. 跳变检测：宿主给的 turn 比上次清理轮跳了 >1（fork/重放/宿主重编号），
+    // age = currentTurn - lastUsedTurn 失真 —— 矩阵脚本据此单独标记，避免静默污染数字。
+    if (hostTurn > 0 && state.lastCleanupTurn !== undefined && hostTurn > state.lastCleanupTurn + 1) {
+      state.turnJumped = true
+      ctx.logger?.warn?.('dsh-tool-toggle: turn jump detected lastCleanup=' + state.lastCleanupTurn + ' current=' + hostTurn + '; age-based scoring unreliable this round')
+    }
     // 修 1（2026-12-12）：宿主给了真实 turn 就用它（正常路径，绝大多数情况）。
     if (hostTurn > 0) return hostTurn
     // 兜底分支（payload 缺 turn 的旧/异常形态）：不再用 state.turns。
@@ -1540,11 +1605,24 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
 
     // 自适应阈值（默认关闭）：短会话 0.5 / 巨会话 giantThreshold；关闭时恒返回配置值
     const adaptive = cleanupConfig.adaptiveThreshold
+    // 25. 二阶校准输入：上一轮 plan 的观测死 schema 占比（非 core 判死 / 非 core 全集）——
+    // 用上一轮：本轮阈值必须先于 plan 决定（滞回闭环跨轮生效）
+    let observedDeadRatio: number | undefined
+    let recentDeadRatios: number[] | undefined
+    if (adaptive?.enabled === true && adaptive?.secondOrder?.enabled !== false && state.lastPlanDecisions) {
+      const coreNow = pickCore(agentId)
+      const nonCore = state.lastPlanDecisions.filter((d) => !coreNow.includes(d.name))
+      observedDeadRatio = nonCore.length > 0 ? nonCore.filter((d) => d.action === 'drop').length / nonCore.length : 0
+      state.deadRatioHistory = [...(state.deadRatioHistory ?? []), observedDeadRatio].slice(-10)
+      recentDeadRatios = state.deadRatioHistory
+    }
     const dropThreshold = adaptive?.enabled === true
       ? resolveThreshold(
           { ...adaptive, dropThreshold: cleanupConfig.dropThreshold },
           turn,
           known.size,
+          observedDeadRatio,
+          recentDeadRatios,
         )
       : cleanupConfig.dropThreshold
 
@@ -1586,6 +1664,31 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     // 在用口径对齐（任务 6）：expiry 队列里 active callId 对应的工具与 history.pending
     // 取并集喂 planCleanup —— 「结果未回」由 callId 生命周期表达的调用同样受 inflight 保护，
     // 不再因 history 窗口裁剪而漏保护（两者本就是同一件事的两个来源）。
+    // 23. 转移矩阵在线学习：A→B 共现（turn 差 ≤1），0.9 衰减，确定性
+    try {
+      const decayed = new Map<string, Map<string, number>>()
+      for (const [from, inner] of state.transitionCounts) {
+        const target = new Map<string, number>()
+        for (const [to, count] of inner) target.set(to, Math.max(0, Math.round(count * 0.9)))
+        decayed.set(from, target)
+      }
+      state.transitionCounts = decayed
+      const calls = state.recentCalls
+      for (let i = 0; i < calls.length; i += 1) {
+        const left = calls[i]
+        if (!left?.tool) continue
+        for (let j = 0; j < calls.length; j += 1) {
+          if (i === j) continue
+          const right = calls[j]
+          if (!right?.tool || right.tool === left.tool) continue
+          if (Math.abs(right.turn - left.turn) > 1) continue
+          const inner = state.transitionCounts.get(left.tool) ?? new Map<string, number>()
+          inner.set(right.tool, (inner.get(right.tool) ?? 0) + 1)
+          state.transitionCounts.set(left.tool, inner)
+        }
+      }
+    } catch { /* 在线学习失败不影响清理 */ }
+
     const expiryActive = [...new Set([...state.expiry.pending.values()].map((entry) => entry.name))].sort()
     const inflight = [...new Set([...history.pending, ...expiryActive])].sort()
 
@@ -1610,11 +1713,31 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
             currentQuery: history.query,
             currentTurn: turn,
             pool: names.map((name) => ({ name, description: descriptionOf.get(name) ?? '' })),
+            transitionCounts: state.transitionCounts.size > 0 ? state.transitionCounts : undefined,
           },
           {
             enabled: true,
             maxWarmup: cleanupConfig.warmup?.maxWarmup ?? 3,
-            intentMap: cleanupConfig.warmup?.intentMap ?? {},
+            intentMap: (() => {
+              try {
+                // 24. 意图词表外部化：warmup.intentMapPath 指向的文件（~/ 展开），改词表不用重编译
+                const rawPath = cleanupConfig.warmup?.intentMapPath
+                if (typeof rawPath === 'string' && rawPath !== '') {
+                  const resolved = rawPath.startsWith('~') ? join(homedir(), rawPath.slice(2)) : rawPath
+                  if (existsSync(resolved)) {
+                    const external = JSON.parse(readFileSync(resolved, 'utf8'))
+                    const merged = { ...(cleanupConfig.warmup?.intentMap ?? {}) }
+                    if (external && typeof external === 'object' && !Array.isArray(external)) {
+                      for (const [k, v] of Object.entries(external as Record<string, unknown>)) {
+                        if (Array.isArray(v)) merged[k] = [...new Set([...(merged[k] ?? []), ...v.filter((x) => typeof x === 'string')])]
+                      }
+                    }
+                    return merged
+                  }
+                }
+              } catch { /* 外部词表失败回退内置（fail-open） */ }
+              return cleanupConfig.warmup?.intentMap ?? {}
+            })(),
             useTransition: cleanupConfig.warmup?.useTransition !== false,
             coreTools: (config.coreTools?.length ? config.coreTools : pickCore(agentId)),
             // 来源先验低的工具马上会被 cleanup 判死，不预热（分母口径一致）
@@ -1662,6 +1785,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     }
     decisions.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0))
     state.lastDecisions = decisions.map((decision) => ({ name: decision.name, reason: decision.reason, action: decision.action }))
+    state.lastPlanDecisions = decisions
 
     // 预热豁免：租期仍有效的预热工具不进 forceDenied —— 否则 cleanup 会把刚
     // 预热进来的工具当死 schema 卸掉（预热与 pinned/explicit 同级参与 allow）。
@@ -1678,6 +1802,19 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     )
   }
 
+  // 16. 两套 pending 键的配置校验：都显式设置且不等 → warn（防「配错一个键」的静默行为）
+  try {
+    const rawCleanup = (config.cleanup ?? {}) as { pendingExpiryTurns?: unknown; expiry?: { pendingRetentionTurns?: unknown } }
+    const aSet = rawCleanup.pendingExpiryTurns !== undefined
+    const bSet = rawCleanup.expiry?.pendingRetentionTurns !== undefined
+    if (aSet && bSet && Number(rawCleanup.pendingExpiryTurns) !== Number(rawCleanup.expiry?.pendingRetentionTurns)) {
+      ctx.logger?.warn?.(
+        'dsh-tool-toggle: cleanup.pendingExpiryTurns (' + String(rawCleanup.pendingExpiryTurns) +
+        ') 与 cleanup.expiry.pendingRetentionTurns (' + String(rawCleanup.expiry?.pendingRetentionTurns) +
+        ') 都被显式设置且不等 —— 前者是 inflight 驻留（chain 保护），后者是未回调用回收宽限，语义不同，请确认是有意配置',
+      )
+    }
+  } catch { /* 校验失败不阻塞启动 */ }
   const cleanupConfig = config.cleanup
     ?? { enabled: true, lookbackTurns: 5, dropThreshold: 0.5, protect: [], protectCore: false, coreGrace: 0.5, pendingExpiryTurns: 2, expiry: { mode: 'call', stableTurns: 2 } }
   // 来源先验只读一次（文件是离线预聚合的，运行期零写入）；失败 fail-open=undefined
@@ -1866,6 +2003,10 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
           released: { type: 'array', items: { type: 'string' } },
           /** 本轮被 expiry（调用级临时令牌）禁止的工具：与 released 分开报，两者触发点不同 */
           expiring: { type: 'array', items: { type: 'string' } },
+          /** 14. inflight 工具的剩余驻留期（轮）：expiry 队列 active callId 的工具逐个报「还剩几轮」 */
+          inflightRetentionLeft: { type: 'object', additionalProperties: { type: 'number' } },
+          /** 14. expiry 队列同一口径的独立键（与 inflight 分开命名，防运维配错键） */
+          expiryRetentionLeft: { type: 'object', additionalProperties: { type: 'number' } },
           gate: {
             type: 'object',
             // 宿主的 schema 校验器拒绝 type 数组（['string','null'] 会报
@@ -2074,6 +2215,32 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
         /** 本轮被 expiry（调用级临时令牌）禁止的工具：与 released 分开报，面板才能
          *  区分「清理卸载」和「结果迟迟未回被临时禁止」—— 两者触发点、生命周期都不同 */
         expiring: [...state.expiryDenied].sort(),
+      // 14. 剩余驻留期（轮）：expiry 队列 active callId 的工具逐个报「还剩几轮」，
+      // 与 cleanup 的 inflight 窗口分开命名 —— 两个键默认都是 2，运维极易配错。
+      inflightRetentionLeft: (() => {
+        const out: Record<string, number> = {}
+        const turnNow = Math.max(1, state.lastCleanupTurn ?? 1)
+        const stable = Math.max(0, Number(cleanupConfig.expiry?.stableTurns ?? 2))
+        const retention = Math.max(0, Number(cleanupConfig.expiry?.pendingRetentionTurns ?? 2))
+        for (const [, entry] of state.expiry.pending) {
+          if (!entry?.name) continue
+          const callTurn = Number(entry.turn) > 0 ? Number(entry.turn) : 0
+          out[entry.name] = callTurn > 0 ? Math.max(0, stable + retention - (turnNow - callTurn)) : stable + retention
+        }
+        return out
+      })(),
+      expiryRetentionLeft: (() => {
+        const out: Record<string, number> = {}
+        const turnNow = Math.max(1, state.lastCleanupTurn ?? 1)
+        const stable = Math.max(0, Number(cleanupConfig.expiry?.stableTurns ?? 2))
+        const retention = Math.max(0, Number(cleanupConfig.expiry?.pendingRetentionTurns ?? 2))
+        for (const [, entry] of state.expiry.pending) {
+          if (!entry?.name) continue
+          const callTurn = Number(entry.turn) > 0 ? Number(entry.turn) : 0
+          out[entry.name] = callTurn > 0 ? Math.max(0, stable + retention - (turnNow - callTurn)) : stable + retention
+        }
+        return out
+      })(),
         turn: {
           number: state.turns,
           opened: [...state.turnExtra].sort(),
@@ -2119,12 +2286,18 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
         humanPlugins: graphConfig.humanPlugins ?? [],
         turnScoped: config.turnScoped !== false,
       })
+      // 30. graphVersion：工具图内容（分组 + 清理参数）的短哈希 —— 模型可感知「图变了」，
+      // 配合 decision 归因排查「模型为什么不知道某工具」时有据可查。
+      const graphVersion = createHash('sha256')
+        .update(JSON.stringify({ groups: config.groups, cleanup: config.cleanup, coreTools: config.coreTools }))
+        .digest('hex').slice(0, 8)
+      const sectionWithVersion = section.endsWith('\n') ? section + 'graphVersion: ' + graphVersion + '\n' : section + '\ngraphVersion: ' + graphVersion + '\n'
       // 宿主 section API 是具名对象形态（name + text），与 dsh-genui / dsh-tencent-docs 一致；
       // 传裸字符串会被静默跳过——段永远不渲染（v0.5.22 的 bug，v0.5.23 修复）。
       ctx.effect(() => {
         const unregister = (ctx as unknown as { systemPrompt?: { section: (s: { name: string; text: string }) => () => void } }).systemPrompt?.section({
           name: 'dsh-tool-toggle:tool-graph',
-          text: section,
+          text: sectionWithVersion,
         })
         return () => unregister?.()
       }, 'dsh-tool-toggle: tool graph section')

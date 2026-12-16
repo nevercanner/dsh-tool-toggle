@@ -1,0 +1,8 @@
+feat(refine): 优化批 13-17/19/21/23-25/28/30-32（机制缝隙 + 观测盲区 + 预测升级 + 工程卫生）
+
+13 tools/change 撤下即 deny（不等 cleanup）；14 list 报 inflightRetentionLeft/expiryRetentionLeft（键分开命名）；
+15 turn 跳变 warn；16 两套 pending 键启动校验；17 restrict 抛错根因 warn 可见化；
+19 cleanup-projection 前缀失效比；21 priors.mjs 离线聚合；23 转移矩阵在线学习（0.9 衰减）；
+24 intentMap 外部文件；25 二阶自适应滞回；28 verify:thresholds；30 graphVersion；31 JSONL schemaVersion；32 prepublish.mjs。
+
+验证：tests/refine.test.mjs 20/20；npm run verify 19 文件全绿；matrix-threshold 门槛不回退。
