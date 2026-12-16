@@ -155,8 +155,20 @@ cleanup:                                        # 每轮强制清理（阶段二
 | `diagnostics.dashboard.exportFormats` | `["md","json","html"]` | 导出格式白名单 |
 | `diagnostics.dashboard.compareEnabled` | `false` | 跨会话对比开关 |
 | `cleanup.warmup.intentMapPath` | 未设 | 意图词表外部文件（~/ 展开；改词表不用重编译） |
-| `cleanup.adaptiveThreshold.secondOrder` | 默认开 | 二阶校准：连续 N 轮观测死 schema 占比 → 阈值放宽/收紧（滞回防振荡） |
+| `cleanup.adaptiveThreshold.secondOrder.enabled` | `false` | 二阶校准总开关（滞回防振荡，默认关闭） |
+| `cleanup.adaptiveThreshold.secondOrder.relaxBelow` | `0.05` | 转移频次低于此值时阈值放宽 |
+| `cleanup.adaptiveThreshold.secondOrder.tightenAbove` | `0.2` | 转移频次高于此值时阈值收紧 |
+| `cleanup.adaptiveThreshold.secondOrder.relaxedThreshold` | `0.6` | 放宽态阈值 |
+| `cleanup.adaptiveThreshold.secondOrder.tightenedThreshold` | `0.25` | 收紧态阈值 |
 | `cleanup.sourcePrior.priorPath` | 等价 path | priors.json 路径（任务书配置名） |
+| `cleanup.cacheAware.enabled` | `false` | 缓存命中率分叉总开关（命中率过低允许更激进裁剪） |
+| `cleanup.cacheAware.minHitRate` | `0.5` | 命中率（allow 签名相邻不变占比）低于该值切激进模式 |
+| `cleanup.cacheAware.windowTurns` | `10` | 命中率统计窗口（条签名） |
+| `cleanup.cacheAware.aggressiveThreshold` | `0.35` | 激进模式的 dropThreshold（比默认 0.5 更狠） |
+| `cleanup.transientSource.enabled` | `false` | 瞬态来源在线校验总开关（来源批整体消失达阈值判瞬态） |
+| `cleanup.transientSource.threshold` | `2` | 来源工具整体消失累计轮数达该值判瞬态（reason="transient-source"） |
+| `cleanup.ownLayer.enabled` | `true` | own-layer 用量上报（只读汇总，零行为影响） |
+| `cleanup.ownLayer.prefixes` | `ops_,dev_,agent_teams_,dsh_bus_,pipeline_,team_task_,file_,fs_` | own-layer 前缀表（与面板同源口径） |
 
 token 估算口径（v0.6.0 起）：CJK 1.5 token/字 + 其余 0.25 token/字 —— 纯英文与旧 chars/4 完全一致，中文-heavy schema 不再系统性低估。`npm run tools:report` 输出含「清理决定归因（reason 占比）」与「前缀失效比」参考列。
 
@@ -392,6 +404,8 @@ cleanup:
 核心候选），所以门槛不回退。这条断言随 `npm test` 一起跑。
 
 v0.6.0 全部新能力（预热 / schema 缓存 / 自适应阈值 / 来源先验 / inflight 对齐 / 决策归因 / 分脚本估算）默认关闭或零配置，`npm run verify` 全绿即总验收：matrix-threshold 短 ≤5% / 巨 ≤20% 不回退，cleanup / diagnostics / expiry 存量用例零改动全过。
+
+v0.7.2 优化批（33/35/38/39/43/48）回归断言（新增 5 个测试文件，随 `npm test` 跑）：`cache-aware`——同输入同输出、命中率数据不足 fail-open 走稳定阈值，默认关闭时门槛不回退；`transient-source`——同来源同轮去重、跨轮累计、达阈值全 drop、无来源前缀不受影响；`interrupt`——返回清掉条目数、空队列 0、纯函数不改入参（实际清空由调用方执行，探测位缺失时降级为 no-op）；`compaction-reconcile`——无变化/compaction 桶/plugin 桶/unattributed 四桶归因确定性；`doc-check`——正例（README 与代码常量一致）exit 0、反例（README 缺配置默认值）exit 1 指出漂移。own-layer 用量与失效归因只在 tool-report 汇总层输出，零行为影响。
 
 v0.7.1 优化批（13-17/19/21/23-25/28/30-32）：tools/change 撤下即 deny、list 报剩余驻留期（inflight/expiryRetentionLeft 分开命名）、turn 跳变 warn、两套 pending 键启动校验、restrict 抛错根因可见化、转移矩阵在线学习（0.9 衰减）、intentMap 外部文件、二阶自适应滞回、前缀失效指标进 cleanup-projection、priors.mjs 离线聚合、verify:thresholds 快速通道、graphVersion、JSONL schemaVersion、prepublish.mjs 发布前三检。
 
