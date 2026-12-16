@@ -13,6 +13,8 @@
  *   - 占比按会话加权：Σ死亡工具token / Σ全部工具token（单会话 fixture 上等价于直接相除）
  */
 import { readFileSync, existsSync } from 'node:fs'
+import { OWN_LAYER_PREFIXES } from '../lib/dashboard.js'
+import { attributeInvalidations } from '../lib/compaction-reconcile.js'
 
 const args = process.argv.slice(2)
 const flag = (name, fallback) => {
@@ -142,6 +144,42 @@ for (const session of sessions.values()) {
 const share = totalTokens === 0 ? 0 : (deadTokens / totalTokens) * 100
 const sorted = [...tools.values()].sort((left, right) => right.tokens - left.tokens)
 
+// 43：与压缩器对账 —— 前缀失效拆三类：本插件施加 / 压缩器同轮 / 无法归因（旧记录）
+const attribution = { compaction: 0, plugin: 0, unattributed: 0 }
+{
+  const bySession = new Map()
+  for (const record of records) {
+    const id = record.sessionId ?? '(unknown)'
+    if (!bySession.has(id)) bySession.set(id, { sigs: [], flags: [] })
+    const bucket = bySession.get(id)
+    bucket.sigs.push(Array.isArray(record.enabledTools) ? record.enabledTools.map((entry) => entry.name).sort().join('\0') : '')
+    bucket.flags.push(record.compactionThisTurn === true)
+  }
+  for (const bucket of bySession.values()) {
+    const split = attributeInvalidations(bucket.sigs, bucket.flags)
+    attribution.compaction += split.compaction
+    attribution.plugin += split.plugin
+    attribution.unattributed += split.unattributed
+  }
+}
+// 35：own-layer 用量（ops 层建议信号）—— own-layer 前缀工具的调用次数（0 次 = 建议撤）
+const maxCalls = new Map()
+for (const record of records) {
+  for (const [name, count] of Object.entries(record.callCounts ?? {})) {
+    if (count > (maxCalls.get(name) ?? 0)) maxCalls.set(name, count)
+  }
+}
+const ownLayerUsage = (() => {
+  const names = new Set()
+  for (const record of records) {
+    for (const tool of record.enabledTools ?? []) {
+      if (OWN_LAYER_PREFIXES.some((prefix) => tool.name.startsWith(prefix))) names.add(tool.name)
+    }
+  }
+  const list = [...names].map((name) => ({ name, calls: maxCalls.get(name) ?? 0 })).sort((a, b) => (a.name < b.name ? -1 : 1))
+  return { total: list.length, zeroCall: list.filter((tool) => tool.calls === 0).length, tools: list }
+})()
+
 if (asJson) {
   console.log(
     JSON.stringify(
@@ -159,6 +197,10 @@ if (asJson) {
         /** allow 签名变化次数 / 记录数（前缀缓存抖动比；参考列，不作为门槛） */
         prefixInvalidations,
         prefixInvalidationRatio: records.length === 0 ? 0 : Number((prefixInvalidations / records.length).toFixed(4)),
+        /** 43：前缀失效归因拆分（本插件 / 压缩器 / 无法归因） */
+        attribution,
+        /** 35：own-layer 用量（ops 层建议信号） */
+        ownLayerUsage,
         /** cleanup 决定归因：reason → 出现次数（kept+dropped 合计口径） */
         reasons: Object.fromEntries(reasonCounts),
         dead: dead.map((name) => ({ name, tokens: tools.get(name)?.tokens ?? 0 })),
@@ -231,6 +273,13 @@ console.log(`  判定                   ${verdict}`)
 console.log('参考列（不作为门槛）：')
 console.log(`  工具定义 token 合计    ${num(totalTokens)}（基线约 11,000）`)
 console.log(`  前缀失效比            ${prefixInvalidations}/${records.length} = ${((records.length === 0 ? 0 : prefixInvalidations / records.length) * 100).toFixed(2)}%（allow 签名变化次数 / 记录数）`)
+console.log(`  前缀失效归因          本插件 ${attribution.plugin} / 压缩器 ${attribution.compaction} / 无法归因 ${attribution.unattributed}（43 对账）`)
+if (ownLayerUsage.total > 0) {
+  console.log(`  own-layer 用量       ${ownLayerUsage.total} 个工具，${ownLayerUsage.zeroCall} 个整会话零调用（ops 层建议撤；35）`)
+  for (const tool of ownLayerUsage.tools.filter((item) => item.calls === 0)) {
+    console.log(`    - ${pad(tool.name, 34)}0 次调用`)
+  }
+}
 console.log(`  死 schema token 合计   ${num(deadTokens)}（${dead.length} 个工具）`)
 if (sessionShares.length > 0) {
   console.log('  单会话快照：')
