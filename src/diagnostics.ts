@@ -56,6 +56,16 @@ export type ToolUsageRecord = {
    * 只在汇总层消费：逐轮看「缓存到底省没省」，不参与任何判定。
    */
   schemaCacheHit?: boolean
+  /**
+   * token 估算来源（37 探测位）：'host' = 宿主 schema 自带 token 数；
+   * 'estimate' = 本插件估算（当前唯一来源）。undefined = 未探测。
+   */
+  tokenSource?: 'host' | 'estimate'
+  /**
+   * 本轮是否命中宿主压缩事件（43 对账）：true = 前缀失效可能由压缩器导致；
+   * undefined/false = 旧记录或未探测（汇总层按 unattributed 处理）。
+   */
+  compactionThisTurn?: boolean
   /** JSONL schema 版本（31）：字段演进时消费方按版本分支 */
   schemaVersion?: number
   /**

@@ -24,6 +24,9 @@ import { createDiagnostics, tokensOfDefinition, SCHEMA_VERSION, type ToolUsageRe
 import { planCleanup, type CleanupDecision } from './cleanup.js'
 import { predictWarmup } from './predict.js'
 import { resolveThreshold } from './adaptive-threshold.js'
+import { computeCacheHitRate, resolveTrimMode } from './cache-aware.js'
+import { markSourcesRemoved, transientDrops } from './transient-source.js'
+import { clearInflightOnInterrupt } from './interrupt.js'
 import { createSchemaCache, estimateToolTokens, stableSchemaHash } from './schema-cache.js'
 import { loadSourcePriors, sourcePriorOf, type SourcePriors } from './source-prior.js'
 import { dashboardHandler, type DashboardRouteDeps } from './dashboard.js'
@@ -263,6 +266,47 @@ export const Config = z.object({
         })
         .default({ enabled: false, shortSessionTurns: 30, giantToolPool: 120, giantThreshold: 0.3 }),
       /**
+       * 缓存命中率分叉（33）：「稳定 > 裁剪」的前提是前缀缓存命中率高。命中率
+       * （allow 签名相邻不变占比）低于 minHitRate 时切激进模式，用 aggressiveThreshold
+       * 裁剪；否则维持配置阈值。数据不足（<2 条签名）fail-open 走稳定模式。
+       * 默认关闭 —— 现有矩阵门槛不受影响。
+       */
+      cacheAware: z
+        .object({
+          enabled: z.boolean().default(false),
+          /** 命中率低于该值切激进模式（默认 0.5） */
+          minHitRate: z.number().min(0).max(1).default(0.5),
+          /** 统计窗口（条签名，默认 10） */
+          windowTurns: z.number().default(10),
+          /** 激进模式的 dropThreshold（默认 0.35） */
+          aggressiveThreshold: z.number().min(0).max(1).default(0.35),
+        })
+        .default({ enabled: false, minHitRate: 0.5, windowTurns: 10, aggressiveThreshold: 0.35 }),
+      /**
+       * 瞬态来源在线校验（38）：某来源前缀的工具批接入后下轮整体消失（seenTwice
+       * 阈值），判该来源为瞬态 —— 下批接入直接判 dropped（reason="transient-source"），
+       * 不等离线先验。来源前缀提取口径同 sourcePrior（mcp__server__）。
+       * 默认关闭。
+       */
+      transientSource: z
+        .object({
+          enabled: z.boolean().default(false),
+          /** 来源工具整体消失累计次数达到该值判瞬态（默认 2） */
+          threshold: z.number().default(2),
+        })
+        .default({ enabled: false, threshold: 2 }),
+      /**
+       * own-layer 用量上报（35）：汇总诊断 JSONL 里 own-layer 前缀工具的调用次数，
+       * 让 ops 层看见「19 个里 14 个整会话没调用」。只读汇总，零行为影响。
+       */
+      ownLayer: z
+        .object({
+          enabled: z.boolean().default(true),
+          /** own-layer 前缀表（与 dashboard.ts 的 OWN_LAYER_PREFIXES 同源口径） */
+          prefixes: z.array(z.string()).default(['ops_', 'dev_', 'agent_teams_', 'dsh_bus_', 'pipeline_', 'team_task_', 'file_', 'fs_']),
+        })
+        .default({ enabled: true, prefixes: ['ops_', 'dev_', 'agent_teams_', 'dsh_bus_', 'pipeline_', 'team_task_', 'file_', 'fs_'] }),
+      /**
        * 来源级先验（巨会话地板）：新接入工具若来源前缀（如 mcp__rea__）在跨会话
        * 历史 JSONL 里的调用率低于 threshold，直接判 dropped（reason="source-prior"），
        * 不进打分分母。priors.json 缺失/损坏/超龄 → 整个特性 fail-open 回退旧口径。
@@ -393,6 +437,12 @@ export interface PluginConfig {
     }
     /** 来源级先验；默认关闭 */
     sourcePrior?: { enabled?: boolean; path?: string; threshold?: number; maxAgeDays?: number }
+    /** 缓存命中率分叉（33）：命中率过低允许更激进裁剪；默认关闭 */
+    cacheAware?: { enabled?: boolean; minHitRate?: number; windowTurns?: number; aggressiveThreshold?: number }
+    /** 瞬态来源在线校验（38）：来源批整体消失达阈值判瞬态；默认关闭 */
+    transientSource?: { enabled?: boolean; threshold?: number }
+    /** own-layer 用量上报（35）：只读汇总，零行为影响 */
+    ownLayer?: { enabled?: boolean; prefixes?: string[] }
     /** 调用级临时令牌；mode 只有 'call' 已实现，'turn'/'ttl' 回退 'call' */
     expiry?: { mode?: string; stableTurns?: number; pendingRetentionTurns?: number }
   }
@@ -570,8 +620,14 @@ type AgentState = {
   dispose?: () => void
   /** 上次编译出的 allow 集合（变了才重建，避免无谓的 tools/change 抖动） */
   applied?: string
+  /** 最近 applyTo 的 allow 签名序列（尾部最新）—— 缓存命中率统计输入（33） */
+  allowSignatures: string[]
+  /** 瞬态来源计数（38）：来源前缀 → 整体消失轮数 */
+  transientSources: Map<string, number>
   /** 本次编译是否命中 schema token 缓存（诊断 JSONL 的 schemaCacheHit 字段） */
   schemaCacheHit?: boolean
+  /** 本轮是否命中宿主压缩事件（43 对账；探测位，默认 false） */
+  compactionThisTurn?: boolean
 }
 
 /** 一条被门禁接纳的群消息（FIFO 队列元素） */
@@ -866,6 +922,47 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
   })
 
   /**
+   * 43 探测位：宿主压缩事件（候选名逐一试，宿主暴露哪个就命中哪个）。
+   * 命中 → 本轮 compactionThisTurn=true，汇总层把前缀失效拆「压缩器导致」。
+   * 探测不到时恒 false —— 诚实降级，不冒充任何一方。
+   */
+  for (const event of ['agent/compact', 'session/compact', 'context/compact', 'agent/compaction', 'session/compaction']) {
+    try {
+      ctx.on(event, (payload: any) => {
+        const agentId = payload?.agent?.id
+        if (!agentId) return
+        const state = states.get(agentId)
+        if (state) state.compactionThisTurn = true
+      })
+    } catch { /* 宿主不认这个事件名：静默跳过（降级路径） */ }
+  }
+
+  /**
+   * 39 探测位：会话中断事件（kill/abort/close 候选名）。宿主暴露哪个就命中哪个 ——
+   * 命中即清空 inflight 队列（pending/denied），allow 集合保持最后一次成功施加
+   * 的状态（fail-open：会话断了但可见性不抖）。探测不到时走降级路径（驻留期兜底）。
+   */
+  for (const event of ['agent/killed', 'session/interrupted', 'agent/interrupted', 'session/aborted', 'agent/aborted']) {
+    try {
+      ctx.on(event, (payload: any) => {
+        const agentId = payload?.agent?.id
+        if (!agentId) return
+        try {
+          const state = states.get(agentId)
+          if (!state) return
+          const cleared = clearInflightOnInterrupt({
+            pending: state.expiry.pending,
+            denied: state.expiryDenied,
+          })
+          state.expiry.pending = new Map()
+          state.expiryDenied.clear()
+          void cleared
+        } catch { /* fail-open：队列清理失败不影响其余状态 */ }
+      })
+    } catch { /* 宿主不认这个事件名：静默跳过（降级路径） */ }
+  }
+
+  /**
    * 旁路观测：不经门禁直接进 inbox 的消息，登记进 `bypassed`（仅展示）。
    *
    * `agent/inbox/inserted` 是消息**已经进了 inbox 之后**才发的事件（emit，后置），
@@ -1111,6 +1208,11 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     try {
       state.dispose = agent.ctx.tools.restrict({ allow })
       state.applied = signature
+      // 33：签名历史（尾部最新，cap 64）—— 缓存命中率统计输入，只记成功施加
+      state.allowSignatures.push(signature)
+      if (state.allowSignatures.length > 64) {
+        state.allowSignatures.splice(0, state.allowSignatures.length - 64)
+      }
     } catch (error) {
       // 17. restrict 抛错（allow 含宿主不认识的继承工具名）→ 整块 allow 失效。
       // 可见化：把「插件装着但零效果」的根因变成可 grep 的日志（allow 全名单）。
@@ -1142,6 +1244,8 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
         recentCalls: [],
         transitionCounts: new Map<string, Map<string, number>>(),
         newlyConnected: new Map<string, number>(),
+        allowSignatures: [] as string[],
+        transientSources: new Map<string, number>(),
         usage: new Map<string, { lastUsedTurn?: number; count: number }>(),
         /** 同上：cursor 的语义是「已消费到的最大 seq」，起点 -1 才与 seq>cursor 的增量判定自洽 */
         logCursor: -1,
@@ -1195,6 +1299,10 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       for (const name of removed) {
         state.extra.delete(name)
         state.turnExtra.delete(name)
+      }
+      // 38：来源在线校验 —— 该批整体消失，给来源前缀累计消失计数（同来源同轮只计一次）
+      if (removed.length > 0 && cleanupConfig.transientSource?.enabled === true) {
+        markSourcesRemoved(removed, state.transientSources)
       }
       if (removed.length > 0) {
         knownSync.removedSyncs += 1
@@ -1438,6 +1546,11 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       callCountTotal: usage.total,
       callCounts: Object.fromEntries(usage.calls),
       schemaCacheHit: schemaCacheHit === true,
+      // 37：token 估算来源探测位 —— 宿主 schema 至今不带 token 数，只能标 estimate；
+      // 宿主哪天自带了，这里换成 'host'（真实数，估算链路降级为交叉核对）。
+      tokenSource: 'estimate',
+      // 43：压缩事件探测位 —— 命中宿主压缩事件时 true；未探测恒 false（诚实降级）
+      compactionThisTurn: states.get(agentId)?.compactionThisTurn === true,
       schemaVersion: SCHEMA_VERSION,
       // D3 fail-open：decision 生成失败不影响旧字段写入（JSONL 照常落盘）
       ...((() => {
@@ -1616,7 +1729,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       state.deadRatioHistory = [...(state.deadRatioHistory ?? []), observedDeadRatio].slice(-10)
       recentDeadRatios = state.deadRatioHistory
     }
-    const dropThreshold = adaptive?.enabled === true
+    let dropThreshold = adaptive?.enabled === true
       ? resolveThreshold(
           { ...adaptive, dropThreshold: cleanupConfig.dropThreshold },
           turn,
@@ -1625,6 +1738,12 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
           recentDeadRatios,
         )
       : cleanupConfig.dropThreshold
+    // 33：缓存命中率分叉 —— 命中率（allow 签名相邻不变占比）过低时允许更激进裁剪。
+    // fail-open：数据不足（<2 条签名）resolveTrimMode 走稳定模式，阈值原样。
+    if (cleanupConfig.cacheAware?.enabled === true) {
+      const hitRate = computeCacheHitRate(state.allowSignatures, cleanupConfig.cacheAware?.windowTurns ?? 10)
+      dropThreshold = resolveTrimMode(cleanupConfig.cacheAware, hitRate, dropThreshold).dropThreshold
+    }
 
     // 来源级先验（cleanup.sourcePrior，默认关闭）：新接入 + 来源调用率低 → 直接判 dropped。
     // priors 文件缺失/损坏/超龄 → loadPriorsOnce 返回 undefined → 整段跳过（fail-open 回退打分）。
@@ -1646,10 +1765,10 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     for (const [name, seenTurn] of state.newlyConnected) {
       if (seenTurn === 0) state.newlyConnected.set(name, turn)
     }
+    const appliedNow = state.applied ? state.applied.split('\u0000') : []
     const sourceDropped = new Set<string>()
     if (sourcePriors) {
       const priorThreshold = Math.max(0, Number(cleanupConfig.sourcePrior?.threshold ?? 0.05) || 0)
-      const appliedNow = state.applied ? state.applied.split('\u0000') : []
       for (const name of names) {
         const seenTurn = state.newlyConnected.get(name)
         if (seenTurn === undefined || seenTurn === 0 || turn - seenTurn > 1) continue
@@ -1658,6 +1777,18 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
         // S4 幂等：已在 allow（显式打开过）的工具不 drop —— 用户意图优先于先验
         if (appliedNow.includes(name)) continue
         sourceDropped.add(name)
+      }
+    }
+    // 38：瞬态来源在线校验 —— 来源批整体消失达阈值后，下批同来源接入直接判 dropped
+    // （reason="transient-source"），不等离线先验。只对本轮新接入的工具生效。
+    const transientNames = new Set<string>()
+    if (cleanupConfig.transientSource?.enabled === true) {
+      const threshold = Math.max(1, Number(cleanupConfig.transientSource.threshold ?? 2) || 2)
+      const fresh = names.filter((name) => !appliedNow.includes(name))
+      const transient = transientDrops(fresh, state.transientSources, threshold)
+      for (const name of transient.dropped) {
+        sourceDropped.add(name)
+        transientNames.add(name)
       }
     }
 
@@ -1781,7 +1912,14 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     // 诊断 JSONL 每行带 decision.{kept,dropped}。
     const decisions: CleanupDecision[] = [...plan.decisions]
     for (const name of [...sourceDropped].sort()) {
-      decisions.push({ name, score: 0, lexical: 0, recency: 0, action: 'drop', reason: 'source-prior' })
+      decisions.push({
+        name,
+        score: 0,
+        lexical: 0,
+        recency: 0,
+        action: 'drop',
+        reason: transientNames.has(name) ? 'transient-source' : 'source-prior',
+      })
     }
     decisions.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0))
     state.lastDecisions = decisions.map((decision) => ({ name: decision.name, reason: decision.reason, action: decision.action }))
@@ -1852,6 +1990,8 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       // turn-stopping/idle 计一轮而不是被 5s 窗口吞掉（快速连转时尤其重要）。
       const preState = states.get(agentId)
       if (preState) preState.lastTurnEndAt = undefined
+      // 43：每轮开头复位压缩标记（本轮内命中的事件再置 true）
+      if (preState) preState.compactionThisTurn = false
       if (cleanupConfig.enabled) {
         // fail-open：清理逻辑炸了就保持原集合，绝不打断回合（只 warn 一次）
         try {

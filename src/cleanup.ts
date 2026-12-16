@@ -112,6 +112,8 @@ export type CleanupDecision = {
     | 'stale'
     /** 来源先验判死（cleanup.sourcePrior）：新接入 + 来源调用率低，直接 drop */
     | 'source-prior'
+    /** 瞬态来源在线校验判死（cleanup.transientSource）：来源批整体消失达阈值 */
+    | 'transient-source'
 }
 
 export type CleanupResult = {
