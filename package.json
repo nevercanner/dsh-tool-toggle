@@ -63,9 +63,9 @@
     "node": ">=22.18.0"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-tools": ">=0.0.1-rc <2",
+    "@deepseek-ai/dsh-tools": ">=0.0.1-rc.1 <0.1.0 || >=0.1.0-rc.1 <2",
     "@deepseek-ai/schemastery": "^3.18.2",
-    "cordis": ">=4.0.0-rc <5"
+    "cordis": ">=4.0.0-rc.1 <5"
   },
   "scripts": {
     "pretest": "node scripts/tsc.mjs -p tsconfig.json || echo \"[pretest] tsc 不可用，跳过构建（测试将使用现有 lib/）\"",
