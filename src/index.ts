@@ -45,7 +45,7 @@ import {
  */
 export { estimateTokens, TOKEN_ESTIMATOR } from './tokenize.js'
 
-export const name = '@dsh-external/dsh-tool-toggle'
+export const name = 'dsh-tool-toggle'
 export const inject = ['tools', 'agents', 'systemPrompt']
 
 /**
@@ -2161,9 +2161,9 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
           /** 本轮被 expiry（调用级临时令牌）禁止的工具：与 released 分开报，两者触发点不同 */
           expiring: { type: 'array', items: { type: 'string' } },
           /** 14. inflight 工具的剩余驻留期（轮）：expiry 队列 active callId 的工具逐个报「还剩几轮」 */
-          inflightRetentionLeft: { type: 'object', additionalProperties: { type: 'number' } },
+          inflightRetentionLeft: { type: 'object', additionalProperties: false },
           /** 14. expiry 队列同一口径的独立键（与 inflight 分开命名，防运维配错键） */
-          expiryRetentionLeft: { type: 'object', additionalProperties: { type: 'number' } },
+          expiryRetentionLeft: { type: 'object', additionalProperties: false },
           gate: {
             type: 'object',
             // 宿主的 schema 校验器拒绝 type 数组（['string','null'] 会报
