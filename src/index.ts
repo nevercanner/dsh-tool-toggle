@@ -2300,6 +2300,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       /** turn（默认）= 只活本轮；session = 活到 reset */
       const scope: 'turn' | 'session' = args.scope === 'session' ? 'session' : 'turn'
 
+      let ptcBlocked: string[] = []
       if (args.action === 'on' || args.action === 'off') {
         const targets: string[] = []
         const names = normalizeStringList(args.names)
@@ -2324,6 +2325,14 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
           }
         }
         applyTo(agentId)
+        const agent0 = ctx.agents?.get?.(agentId)
+        const restrictableSet0 = agent0 ? restrictableNamesOf(ctx, agent0) : undefined
+        if (restrictableSet0) {
+          for (const t of targets) {
+            if (t.startsWith('group:')) continue
+            if (!restrictableSet0.has(t)) ptcBlocked.push(t)
+          }
+        }
       } else if (args.action === 'policy') {
         const allow = normalizeStringList(args.allow)
         const deny = normalizeStringList(args.deny)
@@ -2411,7 +2420,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
           sessionClosed: [...state.denied].sort(),
         },
         ...(gate === undefined ? {} : { gate }),
-        note: `core=${config.coreTools.length} · 本轮 开${state.turnExtra.size}/关${state.turnDenied.size} · 会话 开${state.extra.size}/关${state.denied.size} · policy 允${state.policyAllow.size}/禁${state.policyDeny.size}${ptc ? ' · PTC 会话：程序内绑定工具不受本插件控制' : ''}${
+        note: `core=${config.coreTools.length} · 本轮 开${state.turnExtra.size}/关${state.turnDenied.size} · 会话 开${state.extra.size}/关${state.denied.size} · policy 允${state.policyAllow.size}/禁${state.policyDeny.size}${ptc ? ' · PTC 会话：程序内绑定工具不受本插件控制' : ''}${ptcBlocked.length > 0 ? ` · 请求的 ${ptcBlocked.join(', ')} 是程序内绑定工具，toggle 管不到；命令行类操作用 cua_run_code，或把脚本文本发给有工具面的会话代跑` : ''}${
           gate === undefined
             ? ''
             : ` · gate=${gate.enabled ? 'on' : 'off'} 处理中=${gate.current ? 1 : 0} 排队=${gate.length}/${gate.limit}`
