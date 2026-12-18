@@ -24,7 +24,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { zstdDecompressSync } from 'node:zlib'
-import { SELF_TOOLS, DEFAULT_CONTEXT_TOOLS } from '../src/constants.ts'
+import { SELF_TOOLS, DEFAULT_CONTEXT_TOOLS } from '../src/tool-catalog.ts'
 import { estimateTokens, TOKEN_ESTIMATOR } from '../src/tokenize.ts'
 
 /** zstd 帧头 magic（28 B5 2F FD）：宿主把会话按帧落盘，每批事件一帧 */

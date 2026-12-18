@@ -59,47 +59,66 @@ export { SELF_TOOLS, DEFAULT_CONTEXT_TOOLS } from './constants.js'
 import { SELF_TOOLS, DEFAULT_CONTEXT_TOOLS } from './constants.js'
 import { renderToolGraph } from './graph.js'
 import type { GraphDependency } from './graph.js'
+import { ToolRegistry, seedBuiltinTools, type ToolRegistryEntry, type ToolRegistration } from './tool-registry.js'
+import {
+  DEFAULT_GROUPS,
+  DEFAULT_CORE_CANDIDATES,
+  DEFAULT_AUTOPICK_LIMIT,
+  DEFAULT_OWN_LAYER_PREFIXES,
+  type ToolTrait,
+} from './tool-catalog.js'
 
-/** 自适应核心工具候选：默认 coreTools 留空时，从这些名字里挑本安装形态实际存在的 */
-const CORE_CANDIDATES: readonly string[] = ['read', 'edit', 'todo_write', 'skill']
-/** 默认核心集落空时，按优先级自动补的「基础工具」精确名（跨安装形态最通用的几个） */
-const BASIC_TOOL_EXACT: readonly string[] = ['read', 'edit', 'pwsh', 'bash', 'todo_write', 'skill']
-/** 其次按前缀补的「工作工具」：插件生态里真正能干活的那批；顺序即优先级 */
-const BASIC_TOOL_PREFIX: readonly string[] = ['ops_', 'dev_', 'agent_teams_', 'dsh_bus_', 'pipeline_', 'team_task_', 'file_', 'fs_']
-/** 自动补时永不挑选的精确名（噪声/边缘工具，不该被塞进核心集 —— weather 就是这一类） */
-const AUTOPICK_EXCLUDE_EXACT: ReadonlySet<string> = new Set(['weather'])
-/** 自动补时永不挑选的前缀（原始图、内置浏览器等，非通用工作能力） */
-const AUTOPICK_EXCLUDE_PREFIX: readonly string[] = ['acp_', 'dsh_browser_']
-/** 自动补核心集最多挑几个：够用即可，避免又把 token 撑大 */
-const AUTOPICK_LIMIT = 4
 /**
- * 默认核心集（coreTools 留空）且 CORE_CANDIDATES 交集为空时的自动补：
- * 按「基础工具优先」从可 restrict 的工具名里挑，最多 AUTOPICK_LIMIT 个。
- * acp_/dsh_browser_/weather 一律不挑；挑不到返回空数组，由调用方退回 SELF_TOOLS + warn。
+ * 运行时注册表：主程序唯一的工具名单来源。启动时登记内置工具与启发式元数据，
+ * 之后新增工具由插件 registerTool() 注入，无需改主程序。
  */
-function pickBasicCore(restrictable: Set<string>): string[] {
-  const picked: string[] = []
-  const take = (name: string): void => {
-    if (picked.length >= AUTOPICK_LIMIT) return
-    if (picked.includes(name)) return
-    if (AUTOPICK_EXCLUDE_EXACT.has(name)) return
-    if (AUTOPICK_EXCLUDE_PREFIX.some((p) => name.startsWith(p))) return
-    if (!restrictable.has(name)) return
-    if (SELF_TOOLS.includes(name)) return
-    picked.push(name)
+const registry = new ToolRegistry()
+
+/** 注册一条工具并返回处置器；重复/缺名明确报错，调用方捕获降级 warn，不静默失败。 */
+function registerTool(registration: ToolRegistration, warn?: (message: string) => void): () => void {
+  try {
+    return registry.register(registration)
+  } catch (error) {
+    warn?.('[dsh-tool-toggle] registerTool 失败：' + String(error))
+    return () => {}
   }
-  for (const name of BASIC_TOOL_EXACT) take(name)
-  if (picked.length < AUTOPICK_LIMIT) {
-    const names = [...restrictable].sort()
-    for (const prefix of BASIC_TOOL_PREFIX) {
-      for (const name of names) {
-        if (picked.length >= AUTOPICK_LIMIT) break
-        if (name.startsWith(prefix)) take(name)
-      }
-    }
-  }
-  return picked
 }
+
+/** 兼容层：惰性登记尚未注册的工具（旧插件未调用 registerTool 也能被识别和调用）。 */
+function ensureTool(name: string): ToolRegistryEntry {
+  return registry.ensure(name)
+}
+
+/** 是否为插件自带的开关工具（注册表 self 角色，避免主程序内联名单）。 */
+function isSelfTool(name: string): boolean {
+  return registry.hasRole(name, 'self')
+}
+
+/** 是否为上下文管理基础设施工具（注册表 context 角色）。 */
+function isContextTool(name: string): boolean {
+  return registry.hasRole(name, 'context')
+}
+
+/** 插件自带开关工具名（按注册顺序）。 */
+function selfToolNames(): string[] {
+  return registry.list().filter((entry) => entry.trait.roles?.includes('self')).map((entry) => entry.name)
+}
+
+/** 上下文管理基础设施工具名（按注册顺序）。 */
+function contextToolNames(): string[] {
+  return registry.list().filter((entry) => entry.trait.roles?.includes('context')).map((entry) => entry.name)
+}
+
+export { registerTool, ensureTool, registry }
+export type { ToolRegistryEntry, ToolRegistration } from './tool-registry.js'
+export { ToolRegistry, ToolRegistryError, seedBuiltinTools } from './tool-registry.js'
+export {
+  DEFAULT_GROUPS,
+  DEFAULT_CORE_CANDIDATES,
+  BUILTIN_TOOL_METADATA,
+  mergeToolTrait,
+  type ToolTrait,
+} from './tool-catalog.js'
 
 /** 默认核心工具：不确定就留空的分类，工具名写全名 */
 export const Config = z.object({
@@ -125,18 +144,7 @@ export const Config = z.object({
   /** 分组定义：group -> 工具名列表（tool_toggle 打开一组 = 放行这组） */
   groups: z
     .dict(z.array(z.string()))
-    .default({
-      rea: ['rea-mcp', '@deepseek-ai/dsh-mcp-client'],
-      browser: ['dsh_browser_'],
-      teams: ['agent_teams_'],
-      mcp: ['mcp_connector_'],
-      subagent: ['subagent', 'subagent_fork', 'send_message', 'list_agents', 'interrupt_agent'],
-      web: ['web_search', 'web_fetch'],
-      media: ['read_image', 'modlens_read_image', 'render_ui', 'validate_dsh_ui'],
-      memory: ['hindsight_'],
-      office: ['present'],
-      jobs: ['ops_bash'],
-    }),
+    .default(DEFAULT_GROUPS),
   /**
    * 每轮默认：不需要任何调用就生效的允许/禁止清单（模式串，支持 name、prefix*、prefix_）。
    *
@@ -314,9 +322,9 @@ export const Config = z.object({
         .object({
           enabled: z.boolean().default(true),
           /** own-layer 前缀表（与 dashboard.ts 的 OWN_LAYER_PREFIXES 同源口径） */
-          prefixes: z.array(z.string()).default(['ops_', 'dev_', 'agent_teams_', 'dsh_bus_', 'pipeline_', 'team_task_', 'file_', 'fs_']),
+          prefixes: z.array(z.string()).default(DEFAULT_OWN_LAYER_PREFIXES),
         })
-        .default({ enabled: true, prefixes: ['ops_', 'dev_', 'agent_teams_', 'dsh_bus_', 'pipeline_', 'team_task_', 'file_', 'fs_'] }),
+        .default({ enabled: true, prefixes: DEFAULT_OWN_LAYER_PREFIXES }),
       /**
        * 来源级先验（巨会话地板）：新接入工具若来源前缀（如 mcp__rea__）在跨会话
        * 历史 JSONL 里的调用率低于 threshold，直接判 dropped（reason="source-prior"），
@@ -754,6 +762,18 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
    * 常驻放行的基础设施。宿主经 schemastery 解析后恒有值；测试/精简宿主直传 config 时兜底。
    */
   const CONTEXT_TOOLS: readonly string[] = config.contextTools ?? DEFAULT_CONTEXT_TOOLS
+
+  // 启动时登记内置工具与基础设施角色（幂等；顺序稳定，重复 apply 不重登记、不报错）。
+  // 注册表是主程序唯一的工具名单来源，之后新增工具由插件 registerTool() 注入。
+  seedBuiltinTools(registry, [...SELF_TOOLS, ...CONTEXT_TOOLS, ...DEFAULT_CORE_CANDIDATES])
+  for (const name of SELF_TOOLS) registry.markRoles(name, ['self'])
+  // 上下文角色随 config.contextTools 动态收敛：contextTools=[] 时这些工具退回普通口径。
+  const currentContext = new Set(CONTEXT_TOOLS)
+  for (const name of currentContext) registry.setRoles(name, ['context'])
+  for (const entry of registry.list()) {
+    if (entry.trait.roles?.includes('context') && !currentContext.has(entry.name)) registry.setRoles(entry.name, [])
+  }
+
   // schema token 增量缓存（LRU 64）：键 allow 签名，值 { tokenEstimate, schemaHash }
   const schemaCache = createSchemaCache()
 
@@ -1052,7 +1072,10 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
 
   const knownOf = (agentId: string): Set<string> => {
     const agent = ctx.agents?.get?.(agentId)
-    return agent ? knownNamesOf(ctx, agent) : new Set<string>()
+    const known = agent ? knownNamesOf(ctx, agent) : new Set<string>()
+    // 兼容层：旧插件未调用 registerTool 的工具也惰性登记，之后统一走注册表查询。
+    for (const name of known) ensureTool(name)
+    return known
   }
 
   /**
@@ -1082,7 +1105,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
    */
   /**
    * 本安装形态实际放行的核心集（compile 与 runCleanup 共用同一份）。
-   * 显式 coreTools 完全尊重；否则按 CORE_CANDIDATES 交集 → pickBasicCore 自适应。
+   * 显式 coreTools 完全尊重；否则按注册表核心候选交集 → 注册表自动补自适应。
    */
   const pickCore = (agentId: string): string[] => {
     const restrictableView = ctx.agents?.get?.(agentId)
@@ -1091,14 +1114,15 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       : undefined
     const configuredCore = config.coreTools ?? []
     if (configuredCore.length > 0) return configuredCore
-    if (!restrictable) return [...CORE_CANDIDATES]
-    const corePresent = CORE_CANDIDATES.filter((name) => restrictable.has(name))
+    if (!restrictable) return registry.coreCandidates()
+    const corePresent = registry.coreCandidates().filter((name) => restrictable.has(name))
     if (corePresent.length > 0) return corePresent
-    const picked = pickBasicCore(restrictable)
+    const picked = registry.autopicks(restrictable, DEFAULT_AUTOPICK_LIMIT)
     if (picked.length === 0) {
+      const coreNames = registry.coreCandidates().join(', ') || '(注册表未登记核心候选)'
       ctx.logger?.warn?.(isPtcSession(agentId)
-        ? '[dsh-tool-toggle] 本会话为 PTC 形态：read/edit/pwsh 等程序内绑定工具不进入 tools 服务，本插件只管层注册工具（如 nebula、注入的插件工具）；核心集只保留 SELF_TOOLS'
-        : '[dsh-tool-toggle] 本安装形态没有可自动放行的基础工具（read/edit/pwsh/ops_ 等），默认核心集只保留 SELF_TOOLS；请用 tool_toggle 打开所需分组')
+        ? '[dsh-tool-toggle] 本会话为 PTC 形态：核心候选 ' + coreNames + ' 等程序内绑定工具不进入 tools 服务，本插件只管层注册工具（如 nebula、注入的插件工具）；核心集只保留 SELF_TOOLS'
+        : '[dsh-tool-toggle] 本安装形态没有可自动放行的基础工具（注册表候选：' + coreNames + '），默认核心集只保留 SELF_TOOLS；请用 tool_toggle 打开所需分组')
     }
     return picked
   }
@@ -1143,11 +1167,11 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     }
     // 插件自己的开关工具永远放行：否则「关得太多」时模型连 tool_permission 都看不见，
     // 会话就被锁死在收窄后的集合里，再也开不回来。
-    for (const name of SELF_TOOLS) allow.add(name)
+    for (const name of selfToolNames()) allow.add(name)
     // 上下文管理工具永远放行：它们是压缩链路的基础设施（billion-context 的 nudge 与
     // 后台自动压缩都检查「请求工具面里有没有 compress」）。默认隐藏 → surface=off →
     // 提醒 ARMED-SUPPRESSED、自动压缩失明。清空 config.contextTools 可退回普通对待。
-    for (const name of CONTEXT_TOOLS) allow.add(name)
+    for (const name of contextToolNames()) allow.add(name)
     const allowEntries = new Set<string>([
       ...(config.defaultAllow ?? []),
       ...state.policyAllow,
@@ -1175,7 +1199,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       // 「本安装形态不存在」滤掉并 warn，否则 restrict() 见到未知 global 直接抛错，
       // 整个收窄作废。它们只豁免 cleanup/候选/死 schema 分母，不豁免存在性校验。
       const dropped = [...allow].filter(
-        (name) => !restrictable.has(name) && !SELF_TOOLS.includes(name),
+        (name) => !restrictable.has(name) && !isSelfTool(name),
       )
       if (dropped.length > 0) {
         ctx.logger?.warn?.(`[dsh-tool-toggle] allow names not present in this install, dropped: ${dropped.join(', ')}`)
@@ -1199,7 +1223,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       // 它们就会在 compile() 最后一步被删掉，模型再也开不回来。
       // 实测：turn22 seq3013->3027、turn26 seq3631->3807 两次丢失，中间均无 tp 调用，
       // 且都发生在回合边界（applyTo 重算）时。
-      if (SELF_TOOLS.includes(name) || CONTEXT_TOOLS.includes(name)) continue
+      if (isSelfTool(name) || isContextTool(name)) continue
       if (denyPatterns.some((pattern) => matchesTool(name, pattern))) allow.delete(name)
     }
     // schema token 增量缓存：allow 签名命中且 schema 哈希未变 → 跳过逐工具估算。
@@ -1332,7 +1356,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     // 消除「面板关了、schema 里还在」的微任务窗口。extra（会话级）与 turnExtra（本轮）都清。
     try {
       const knownNow = knownOf(agentId)
-      const removed = (state.applied ?? '').split('\u0000').filter((name) => name !== '' && !knownNow.has(name) && !SELF_TOOLS.includes(name))
+      const removed = (state.applied ?? '').split('\u0000').filter((name) => name !== '' && !knownNow.has(name) && !isSelfTool(name))
       for (const name of removed) {
         state.extra.delete(name)
         state.turnExtra.delete(name)
@@ -1352,7 +1376,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       const known = knownOf(agentId)
       const previous = state.applied ? state.applied.split('\u0000') : []
       for (const name of known) {
-        if (SELF_TOOLS.includes(name) || previous.includes(name)) continue
+        if (isSelfTool(name) || previous.includes(name)) continue
         if (!state.newlyConnected.has(name)) state.newlyConnected.set(name, 0)
       }
     } catch { /* 观测失败不影响同步本身 */ }
@@ -1564,8 +1588,8 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     const enabledTools = (Array.isArray(schemas) ? schemas : [])
       .filter(
         (definition: { name?: string }) =>
-          !SELF_TOOLS.includes(String(definition?.name ?? '')) &&
-          !CONTEXT_TOOLS.includes(String(definition?.name ?? '')),
+          !isSelfTool(String(definition?.name ?? '')) &&
+          !isContextTool(String(definition?.name ?? '')),
       )
       .map(tokensOfDefinition)
       .sort((left, right) => right.estimatedDefinitionTokens - left.estimatedDefinitionTokens)
@@ -1752,7 +1776,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     // 基础设施工具（开关工具 + 上下文管理工具）不是「会话工具」：不进候选，否则它们会以
     // 0 分进 forceDenied —— allow 里仍永远放行，所以只污染展示与指标（compress 这类若被
     // 卸掉，billion-context 的压缩提醒/自动压缩会重新失明）。
-    const names = [...known].filter((name) => !SELF_TOOLS.includes(name) && !CONTEXT_TOOLS.includes(name))
+    const names = [...known].filter((name) => !isSelfTool(name) && !isContextTool(name))
     // 「模型本轮明确点名」的廉价近似：query 里出现完整工具名或它的短名。
     // 阶段五会把这里换成 detectExplicitToolIntent(reply, catalog) 的严格判定。
     const lowered = history.query.toLowerCase()
@@ -1888,7 +1912,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
         const predicted = predictWarmup(
           {
             visibleTools: [...known]
-              .filter((name) => visibleNow.has(name) && !SELF_TOOLS.includes(name))
+              .filter((name) => visibleNow.has(name) && !isSelfTool(name))
               .map((name) => ({ name, description: descriptionOf.get(name) ?? '' })),
             callHistory: state.recentCalls.slice(),
             currentQuery: history.query,
@@ -2471,8 +2495,8 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       const section = renderToolGraph({
         groups: config.groups,
         ptcNote: true,
-        selfTools: SELF_TOOLS,
-        contextTools: CONTEXT_TOOLS,
+        selfTools: selfToolNames(),
+        contextTools: contextToolNames(),
         coreTools: config.coreTools,
         cleanup: {
           enabled: (config.cleanup?.enabled ?? true) !== false,
@@ -2489,7 +2513,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       // 30. graphVersion：工具图内容（分组 + 清理参数）的短哈希 —— 模型可感知「图变了」，
       // 配合 decision 归因排查「模型为什么不知道某工具」时有据可查。
       const graphVersion = createHash('sha256')
-        .update(JSON.stringify({ groups: config.groups, cleanup: config.cleanup, coreTools: config.coreTools, contextTools: CONTEXT_TOOLS }))
+        .update(JSON.stringify({ groups: config.groups, cleanup: config.cleanup, coreTools: config.coreTools, contextTools: contextToolNames() }))
         .digest('hex').slice(0, 8)
       const sectionWithVersion = section.endsWith('\n') ? section + 'graphVersion: ' + graphVersion + '\n' : section + '\ngraphVersion: ' + graphVersion + '\n'
       // 宿主 section API 是具名对象形态（name + text），与 dsh-genui / dsh-tencent-docs 一致；

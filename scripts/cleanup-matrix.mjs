@@ -24,9 +24,9 @@ import { existsSync, readFileSync } from 'node:fs'
 import { zstdDecompressSync } from 'node:zlib'
 import { planCleanup } from '../lib/cleanup.js'
 import { estimateTokens } from '../lib/tokenize.js'
+import { SELF_TOOLS, DEFAULT_CORE_CANDIDATES } from '../lib/tool-catalog.js'
 
-const CORE = ['read', 'edit', 'todo_write', 'skill']
-const SELF_TOOLS = ['tool_permission', 'tool_toggle']
+const CORE = DEFAULT_CORE_CANDIDATES
 const PENDING_EXPIRY_TURNS = 2
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
 

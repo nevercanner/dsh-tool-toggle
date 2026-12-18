@@ -66,6 +66,25 @@ v0.2.0 起这层开关有了「每轮默认」语义：可以让某轮**临时**
 
 开启 `cleanup.sourcePrior.enabled: true` 后，tools/change 接入的新工具若来源前缀（如 `mcp__rea__`）在跨会话先验文件里的调用率低于 0.05，直接判 dropped（`reason="source-prior"`），不进打分分母 —— 巨会话里「从没被真正用过的 MCP 来源」不再占着 schema 涨分母。先验文件缺失/损坏/超 30 天 → 整个特性 fail-open 回退打分口径。
 
+## 动态注册表 `registerTool()`
+
+工具名单不再在主程序里硬编码。插件通过导出的 `registerTool()` 自行注册工具，主程序无需改动即可识别并纳入开关/token/决策口径：
+
+```js
+import { registerTool } from 'dsh-tool-toggle'
+
+// 注册一个新工具（带角色提示；可选携带工具定义）
+registerTool({
+  name: 'my_tool',
+  definition: { /* 宿主工具定义 */ },
+  trait: { core: true, autopick: true, autopickPriority: 10, roles: ['core'] },
+})
+```
+
+- **顺序稳定**：注册表按注册顺序返回（`list()` / `names()`），保证 allow 签名稳定、不触发前缀失效。
+- **明确报错**：重复注册或缺名抛 `ToolRegistryError`，由调用方捕获降级为 warn，不静默失败、不崩溃宿主。
+- **兼容旧插件**：旧插件不调用 `registerTool()` 也能被识别和调用——`knownOf` 会把已知工具经 `ensureTool()` 惰性登记进注册表，统一走注册表查询。
+- **角色**：`self`（插件自带开关工具，永远放行、绕过 deny）、`context`（压缩链路基础设施）、`core`（默认核心候选）、`autopick`（自动补候选）。上下文角色随 `config.contextTools` 动态收敛，`contextTools: []` 时退回普通口径。
 ## 验收：restrict 生效的判据
 
 restrict 生效 ≠ visible 压到 2–3。判据（2026-12-10 真实会话实测定稿，替代旧的「visible=2–3」判据）：

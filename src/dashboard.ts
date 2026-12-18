@@ -16,6 +16,7 @@
  */
 import { existsSync, readFileSync } from 'node:fs'
 import { SELF_TOOLS, DEFAULT_CONTEXT_TOOLS } from './constants.js'
+import { DEFAULT_OWN_LAYER_PREFIXES } from './tool-catalog.js'
 
 /** own-layer 前缀表（与 pickBasicCore 的自适应前缀同源口径） */
 /**
@@ -40,9 +41,7 @@ import { SELF_TOOLS, DEFAULT_CONTEXT_TOOLS } from './constants.js'
 
 
 /** own-layer 前缀表（与 pickBasicCore 的自适应前缀同源口径） */
-export const OWN_LAYER_PREFIXES: readonly string[] = [
-  'ops_', 'dev_', 'agent_teams_', 'dsh_bus_', 'pipeline_', 'team_task_', 'file_', 'fs_',
-]
+export const OWN_LAYER_PREFIXES: readonly string[] = DEFAULT_OWN_LAYER_PREFIXES
 
 export type CostClass = 'attributable' | 'own-layer' | 'self-tool' | 'core-floor'
 
