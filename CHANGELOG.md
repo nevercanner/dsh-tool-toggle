@@ -1,3 +1,11 @@
+## 0.10.0
+
+- 工具名单改为运行时注册表：主程序不再硬编码任何工具名列表，新增工具通过 `registerTool()` 注册即可被识别，无需改主程序。
+- 兼容层 `ensureTool()`：旧插件不调用 `registerTool()` 也能被惰性登记、统一识别与调用。
+- `pickCore`/`compile`/`runCleanup`/`recordStep`/`tool_permission` 全部走注册表查询，顺序稳定、allow 签名稳定。
+- 目录模块 `tool-catalog.ts` 单点定义 SELF/context/核心候选/分组/前缀；`constants.ts` 改为再导出。
+- 新增 `tests/tool-registry.test.mjs` 13 项回归：动态注册/注销、顺序稳定、旧工具兼容、shell 权限/参数拼装/执行器绑定。
+
 ## 0.7.1
 
 - **机制缝隙修补**：tools/change 撤下工具立即从 allow 删除（不等 cleanup）；list 报 inflightRetentionLeft / expiryRetentionLeft（两个 pending 键分开命名）；turn 跳变（fork/重放）warn 可见化；两套 pending 键都显式设置且不等时启动 warn；restrict 抛错 warn 带 allow 全名单（根因可 grep）。
