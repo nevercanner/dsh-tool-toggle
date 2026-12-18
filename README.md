@@ -280,9 +280,12 @@ cleanup.ts 实际枚举：`core` · `core-grace` · `pinned` · `explicit` · `i
 事件里存着**当时真正发给模型的完整工具定义数组**，可以直接重建基线，不用重跑会话：
 
 ```bash
-npm run tools:baseline -- --session <会话目录|jsonl> [--out diagnostics/real-session-baseline.jsonl] [--stdout]
+npm run tools:baseline -- --session <会话目录|jsonl|jsonl.zstd> [--out diagnostics/real-session-baseline.jsonl] [--stdout]
 npm run tools:baseline                                  # 不传 --session 时取最近一个落盘会话
 ```
+
+`--session` 三种落盘形态都认：`.jsonl`（裸）、`.jsonl.zstd.jsonl`（旧宿主）、`.jsonl.zstd`（当前宿主，
+每批事件一帧 zstd，按 magic 切帧逐帧解压）。
 
 每行与 `diagnostics/tool-usage.jsonl` 同构，另有四列口径说明：
 

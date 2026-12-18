@@ -23,18 +23,49 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import { basename, dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
+import { zstdDecompressSync } from 'node:zlib'
 import { SELF_TOOLS, DEFAULT_CONTEXT_TOOLS } from '../src/constants.ts'
 import { estimateTokens, TOKEN_ESTIMATOR } from '../src/tokenize.ts'
 
-/** 会话事件文件的可读形态：`.jsonl` 或 `.jsonl.zstd.jsonl`（后者是宿主落盘的实际扩展名） */
+/** zstd 帧头 magic（28 B5 2F FD）：宿主把会话按帧落盘，每批事件一帧 */
+const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
+
+/**
+ * 会话事件文件的可读形态，三种扩展名按优先级取：
+ * `.jsonl.zstd.jsonl`（旧宿主）→ `.jsonl`（裸）→ `.jsonl.zstd`（当前宿主，每批事件一帧 zstd）
+ */
 export function pickLogFile(target) {
   const path = resolve(target)
   const info = statSync(path)
   if (info.isFile()) return path
   const names = readdirSync(path)
-  const preferred = names.find((name) => name.endsWith('.jsonl.zstd.jsonl')) ?? names.find((name) => name.endsWith('.jsonl'))
+  const preferred = names.find((name) => name.endsWith('.jsonl.zstd.jsonl'))
+    ?? names.find((name) => name.endsWith('.jsonl'))
+    ?? names.find((name) => name.endsWith('.jsonl.zstd'))
   if (!preferred) throw new Error(`no *.jsonl in ${path}`)
   return join(path, preferred)
+}
+
+/** 多帧 zstd → JSONL 文本：按 magic 切帧，逐帧独立解压（帧间互不依赖，可并行） */
+export function readZstdFrames(raw) {
+  const frames = []
+  let start = 0
+  for (;;) {
+    const idx = raw.indexOf(ZSTD_MAGIC, start)
+    if (idx === -1) break
+    const next = raw.indexOf(ZSTD_MAGIC, idx + ZSTD_MAGIC.length)
+    const end = next === -1 ? raw.length : next
+    frames.push(zstdDecompressSync(raw.subarray(idx, end)).toString('utf8'))
+    start = end
+  }
+  if (frames.length === 0) throw new Error('zstd file contains no frames (bad magic or empty)')
+  return frames.join('\n')
+}
+
+/** 落盘会话的可读文本：`.jsonl` 直接读；`.jsonl.zstd` 按帧解压 */
+export function readEventsFromFile(file) {
+  if (file.endsWith('.zstd')) return readZstdFrames(readFileSync(file))
+  return readFileSync(file, 'utf8')
 }
 
 /** 读 JSONL，跳过无法解析的行（落盘尾部可能被截断） */
@@ -169,6 +200,7 @@ export function analyzeSession(events, options = {}) {
   const calledNames = new Set(calls.map((call) => call.name))
   const lastHeader = headers.at(-1)
   const lastTools = lastHeader ? lastHeader.tools : []
+  const lastRow = rows.at(-1)
   let deadTokens = 0
   let liveTokens = 0
   const deadSchemas = []
@@ -204,6 +236,9 @@ export function analyzeSession(events, options = {}) {
     selfToolsExcluded: selfToolsExcludedTotal,
     lastHeader: {
       tools: lastTools.length,
+      // 分母只减「末行自己排除的」内部工具（自工具 + 上下文工具），
+      // 不能用全量 selfToolsExcluded 合计——多行 header 时会把历史行的排除数也减掉，算出负分母
+      selfExcluded: lastRow ? lastRow.selfToolsExcluded : 0,
       deadSchemas: deadSchemas.length,
       deadTokens,
       liveTokens,
@@ -228,7 +263,7 @@ export function defaultSessionPath() {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const path = join(dir, entry.name)
       if (entry.isDirectory()) walk(path, depth + 1)
-      else if (entry.name.endsWith('.jsonl') && entry.name.startsWith('session')) {
+      else if ((entry.name.endsWith('.jsonl') || entry.name.endsWith('.jsonl.zstd')) && entry.name.startsWith('session')) {
         candidates.push({ path, mtime: statSync(path).mtimeMs })
       }
     }
@@ -257,7 +292,7 @@ function formatSummary(result, source) {
   lines.push(`配对健康度: resultDuplicates=${summary.resultDuplicates} orphanResults=${summary.orphanResults} callsWithoutResult=${summary.callsWithoutResult}`)
   lines.push(`token 合计: 全量 ${summary.toolDefinitionTokensTotal} / 可比分母 ${summary.deadSchemaDenominator} / 排除内部工具 ${summary.selfToolsExcluded} 个`)
   lines.push('')
-  lines.push(`最后一个 header 的死 schema: ${summary.lastHeader.deadSchemas}/${summary.lastHeader.tools - summary.selfToolsExcluded} = ${pct(summary.lastHeader.deadRatio)}`)
+  lines.push(`最后一个 header 的死 schema: ${summary.lastHeader.deadSchemas}/${summary.lastHeader.tools - summary.lastHeader.selfExcluded} = ${pct(summary.lastHeader.deadRatio)}`)
   lines.push('按 token 排序（前 10）：')
   for (const entry of summary.deadSchemas.slice(0, 10)) lines.push(`  ${String(entry.tokens).padStart(6)}  ${entry.name}`)
   if (result.warnings.length > 0) {
@@ -281,7 +316,7 @@ function main(argv) {
     }
   }
   const file = options.session ? pickLogFile(options.session) : defaultSessionPath()
-  const events = readEvents(readFileSync(file, 'utf8'))
+  const events = readEvents(readEventsFromFile(file))
   const result = analyzeSession(events, { sampleRows: options.sampleRows })
 
   if (options.stdout) for (const row of result.rows) console.log(JSON.stringify(row))

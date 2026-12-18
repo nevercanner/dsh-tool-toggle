@@ -10,10 +10,15 @@
  *  - R5 result 的 call 不在本会话（fork 跨会话）→ orphanResults 可见
  *  - R6 真实 51 轮会话（存在才跑）：13 行、6 对重写、0 orphan
  *  - R7 真实样本的 callsSample 与 turn/start 同源；resultSeq = 首次到达、rewriteSeq = 重写
+ *  - R8 多帧 zstd（session.v4.jsonl.zstd）：按 magic 切帧逐帧解压，合成完整事件流
+ *  - R9 末行死 schema 分母用末行自己的 selfToolsExcluded，不用全量合计（负分母回归）
  */
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { globSync } from 'node:fs'
-import { analyzeSession, readEvents } from '../scripts/real-session-baseline.mjs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { zstdCompressSync } from 'node:zlib'
+import { analyzeSession, readEvents, readEventsFromFile } from '../scripts/real-session-baseline.mjs'
 
 let passed = 0
 let failed = 0
@@ -149,6 +154,40 @@ const resultEvent = (callId, turn, text = 'ok') => ['tool/result', { message: { 
       `rewrites=${rewritten.length} dup=${summary.resultDuplicates} `
         + `sample=${rewritten.slice(0, 2).map((sample) => `${sample.resultSeq}→${sample.rewriteSeq}`).join(' ')}`)
   }
+}
+
+// ── R8：多帧 zstd 落盘（session.v4.jsonl.zstd）的读入路径 ─────────────
+{
+  const dir = mkdtempSync(join(tmpdir(), 'rst-'))
+  const file = join(dir, 'session.v4.jsonl.zstd')
+  // 两帧：帧边界落在任意字节位置（第二帧从奇数偏移开始），合成后必须仍是完整 JSONL
+  const frameA = zstdCompressSync(Buffer.from(JSON.stringify({ seq: 0, type: 'turn/start', data: { turn: 1 } }) + '\n', 'utf8'))
+  const frameB = zstdCompressSync(Buffer.from(JSON.stringify({ seq: 1, type: 'request/header', data: { header: { tools: tools('read', 'pwsh') } } }) + '\n', 'utf8'))
+  writeFileSync(file, Buffer.concat([frameA, frameB]))
+  const text = readEventsFromFile(file)
+  const events = readEvents(text)
+  check('R8 .jsonl.zstd 按 magic 切帧逐帧解压，两帧合成完整事件流', events.length === 2 && events[1].type === 'request/header', `events=${events.length}`)
+  check('R8b 解压后可直接 analyzeSession 出基线行', (() => {
+    const { rows } = analyzeSession(events)
+    return rows.length === 1 && rows[0].tools === 2
+  })(), `rows=${(() => { const { rows } = analyzeSession(events); return rows.length })()}`)
+  rmSync(dir, { recursive: true, force: true })
+}
+
+// ── R9：末行死 schema 分母 = 末行 tools − 末行 selfToolsExcluded ──────
+{
+  const events = build([
+    ['turn/start', { turn: 1 }],
+    headerEvent(tools('tool_permission', 'tool_toggle', 'read', 'pwsh')), // 首行 selfExcl=2
+    ['turn/start', { turn: 2 }],
+    headerEvent(tools('compress', 'read', 'pwsh')),                      // 末行 selfExcl=1（上下文工具）
+  ])
+  const { summary, rows } = analyzeSession(events)
+  const last = rows.at(-1)
+  check('R9 末行分母用末行自己的 selfToolsExcluded，不是全量合计',
+    summary.lastHeader.selfExcluded === last.selfToolsExcluded
+    && summary.lastHeader.tools - summary.lastHeader.selfExcluded === 2,
+    `tools=${summary.lastHeader.tools} selfExcluded=${summary.lastHeader.selfExcluded} (全量合计=${summary.selfToolsExcluded} 会算出 ${summary.lastHeader.tools - summary.selfToolsExcluded})`)
 }
 
 console.log(`\n${passed}/${passed + failed} 通过`)
