@@ -48,6 +48,12 @@ check('无 protect 时不渲染空名单段', !bare.includes('protect/pin）: ')
 const noHuman = renderToolGraph({ ...base, humanPlugins: [] })
 check('humanPlugins 清空 → 不渲染常驻段', !noHuman.includes('常驻开启（人用的'))
 
+// 上下文管理工具段（v0.9.1）：常驻在场、不归开关管
+const withCtx = renderToolGraph({ ...base, contextTools: ['compress', 'decompress', 'search_context', 'acp_status'] })
+check('上下文管理工具单独成段', withCtx.includes('### 上下文管理工具（常驻在场，不归开关管）：compress / decompress / search_context / acp_status'))
+check('上下文管理工具段注明不受开关管', withCtx.includes('永远在场'))
+check('未配置 contextTools → 不渲染该段', !g.includes('上下文管理工具'))
+
 let pass = 0
 for (const r of results) { if (r.ok) pass++ }
 console.log(`${pass}/${results.length} 通过`)

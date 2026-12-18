@@ -20,6 +20,8 @@ export interface ToolGraphOptions {
   groups: Record<string, string[]>
   /** 常驻开关工具（基础设施，永不放行关闭） */
   selfTools: readonly string[]
+  /** 上下文管理工具（压缩链路基础设施，常驻放行；空 = 该安装无此平面） */
+  contextTools: readonly string[]
   /** 显式核心集（空 = 自适应，图中如实标注而不是编一个名字） */
   coreTools: readonly string[]
   /** 清理配置（规则原样告诉模型，模型才知道「我为什么突然没了」） */
@@ -52,6 +54,16 @@ export function renderToolGraph(o: ToolGraphOptions): string {
   lines.push('')
   lines.push('本会话的工具由 dsh-tool-toggle 管理：**可以开关、按轮自动清理**。两个开关工具永远在场：')
   lines.push(`  常驻：${o.selfTools.join(' / ')}（tool_permission=申请/查看，tool_toggle=同义别名）`)
+  const contextTools = o.contextTools ?? []
+  if (contextTools.length > 0) {
+    lines.push('')
+    lines.push(
+      `### 上下文管理工具（常驻在场，不归开关管）：${contextTools.join(' / ')}`,
+    )
+    lines.push(
+      '它们是压缩链路的基础设施（压缩/解压/检索/状态）：**永远在场**，显式 deny 也绕不过；隐藏它们会让压缩提醒发不出去。',
+    )
+  }
   lines.push('')
   lines.push('### 有哪些工具（分组）')
   lines.push('未列出的工具默认隐藏；按分组申请一次打开整组：')

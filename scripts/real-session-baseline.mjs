@@ -23,7 +23,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import { basename, dirname, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
-import { SELF_TOOLS } from '../src/constants.ts'
+import { SELF_TOOLS, DEFAULT_CONTEXT_TOOLS } from '../src/constants.ts'
 import { estimateTokens, TOKEN_ESTIMATOR } from '../src/tokenize.ts'
 
 /** 会话事件文件的可读形态：`.jsonl` 或 `.jsonl.zstd.jsonl`（后者是宿主落盘的实际扩展名） */
@@ -120,7 +120,9 @@ export function analyzeSession(events, options = {}) {
     const { turn, source } = rowTurn(header.seq)
     turnSourceCount[source] += 1
 
-    const external = tools.filter((definition) => !SELF_TOOLS.includes(toolName(definition)))
+    const external = tools.filter(
+      (definition) => !SELF_TOOLS.includes(toolName(definition)) && !DEFAULT_CONTEXT_TOOLS.includes(toolName(definition)),
+    )
     const total = estimateTokens(tools)
     const denominator = estimateTokens(external)
     toolDefinitionTokensTotal += total
@@ -173,7 +175,7 @@ export function analyzeSession(events, options = {}) {
   for (const definition of lastTools) {
     const name = toolName(definition)
     // 内部开关工具不进分母（与 diagnostics 同口径）
-    if (SELF_TOOLS.includes(name)) continue
+    if (SELF_TOOLS.includes(name) || DEFAULT_CONTEXT_TOOLS.includes(name)) continue
     const tokens = estimateTokens(definition)
     if (calledNames.has(name)) liveTokens += tokens
     else {

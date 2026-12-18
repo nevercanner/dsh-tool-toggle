@@ -5,7 +5,7 @@
  *  - costClass 四类，每个工具必须落入其一：
  *      attributable : 继承工具，被 restrict/cleanup 隐藏后省下的 token 算收益
  *      own-layer    : ops_ / dev_ / 插件自注册前缀工具，天然绕过 restrict，固定成本
- *      self-tool    : tool_permission / tool_toggle（SELF_TOOLS），固定成本
+ *      self-tool    : tool_permission / tool_toggle（SELF_TOOLS）+ 上下文管理工具（CONTEXT_TOOLS，常驻放行），固定成本
  *      core-floor   : 自适应核心集（coreTools 候选交集），固定成本
  *  - savedAttributableTokens = costClass=attributable 且 status 非 visible 的工具 token 之和。仅此计入收益。
  *  - fixedCostTokens = ownLayerTokens + selfToolsTokens + coreFloorTokens，不参与节省计算。
@@ -15,7 +15,7 @@
  * 硬约束：只读 JSONL，不写、不触发任何工具开关；query 只允许 queryHash 出现；失败 fail-open（空态/原值），绝不显示假数字。
  */
 import { existsSync, readFileSync } from 'node:fs'
-import { SELF_TOOLS } from './constants.js'
+import { SELF_TOOLS, DEFAULT_CONTEXT_TOOLS } from './constants.js'
 
 /** own-layer 前缀表（与 pickBasicCore 的自适应前缀同源口径） */
 /**
@@ -25,7 +25,7 @@ import { SELF_TOOLS } from './constants.js'
  *  - costClass 四类，每个工具必须落入其一：
  *      attributable : 继承工具，被 restrict/cleanup 隐藏后省下的 token 算收益
  *      own-layer    : ops_ / dev_ / 插件自注册前缀工具，天然绕过 restrict，固定成本
- *      self-tool    : tool_permission / tool_toggle（SELF_TOOLS），固定成本
+ *      self-tool    : tool_permission / tool_toggle（SELF_TOOLS）+ 上下文管理工具（CONTEXT_TOOLS，常驻放行），固定成本
  *      core-floor   : 自适应核心集（coreTools 候选交集），固定成本
  *  - savedAttributableTokens = Σ(costClass=attributable 且 status∈{hidden,released}
  *    的工具的 estimatedTokens)。仅此计入收益。
@@ -116,7 +116,13 @@ export const EMPTY_PAYLOAD: DashboardPayload = {
 /** 严格归类：名字非法的工具返回 null（未命中任何类）→ 调用方 fallback own-layer 并 warn */
 export function classifyCostClassStrict(name: string, coreTools: readonly string[] = []): CostClass | null {
   if (typeof name !== 'string' || name === '') return null
-  if ((SELF_TOOLS as readonly string[]).includes(name)) return 'self-tool'
+  if (
+    (SELF_TOOLS as readonly string[]).includes(name) ||
+    // 上下文管理工具（常驻放行的基础设施）：面板按默认名单归类；config.contextTools
+    // 自定义时面板是只读近似——反正它们永远在场，token 计入固定成本而非「可归因节省」。
+    (DEFAULT_CONTEXT_TOOLS as readonly string[]).includes(name)
+  )
+    return 'self-tool'
   if (OWN_LAYER_PREFIXES.some((prefix) => name.startsWith(prefix))) return 'own-layer'
   if (coreTools.includes(name)) return 'core-floor'
   return 'attributable'

@@ -9,3 +9,17 @@
 
 /** 插件自带的开关工具：不代表用户业务能力，不进 diagnostics 的分母。 */
 export const SELF_TOOLS: readonly string[] = ['tool_permission', 'tool_toggle']
+
+/**
+ * 上下文管理工具（billion-context 等代理注册）：压缩/解压/检索/状态查询链路的基础设施。
+ *
+ * 为什么必须常驻放行：压缩提醒（nudge）与后台自动压缩都依赖「请求工具面里存在 compress」——
+ * 隐藏它们会让代理判定 surface=off，提醒被 ARMED-SUPPRESSED 吞掉，压缩链路整体失明。
+ * 与 SELF_TOOLS 同级处理：永远放行、不进清理候选、不进死 schema 分母。
+ */
+export const DEFAULT_CONTEXT_TOOLS: readonly string[] = [
+  'compress',
+  'decompress',
+  'search_context',
+  'acp_status',
+]

@@ -91,6 +91,7 @@ restrict 生效 ≠ visible 压到 2–3。判据（2026-12-10 真实会话实�
 
 - **own-layer 工具（`ops_*` / `dev_*` / 插件自己注册的工具）**：restrict 的语义只过滤「这个 scope **继承**的东西」，自己注册的工具天然绕过。把它们写进 `protect` 是冗余的（无害，但会让人误以为 own-layer 需要 protect 才能保留）。
 - **`tool_permission` / `tool_toggle`（SELF_TOOLS）**：永远放行，不需要 protect。
+- **上下文管理工具（`contextTools`，默认 `compress` / `decompress` / `search_context` / `acp_status`）**：压缩链路基础设施，与自工具同级常驻放行，不需要 protect（详见下节）。
 - 真正值得 pin 的是**会被 cleanup 打分装卸的高频继承工具**，如 `nebula`、`plugin_manager`、`edit`、`read`。
 
 ### SELF_TOOLS 是逃生舱：不可被 `off`
@@ -101,6 +102,19 @@ restrict 生效 ≠ visible 压到 2–3。判据（2026-12-10 真实会话实�
 - 所以要收窄它们**能操作的范围**，用 `policyDeny` 控制它们能开关哪些工具，而不是关掉工具本身。
 - 如果你 `off` 了发现没关掉，这是预期行为。
 
+### 上下文管理工具（`contextTools`）：常驻在场，v0.9.1 起
+
+`compress` / `decompress` / `search_context` / `acp_status`（billion-context 的上下文管理工具）按普通工具参与 restrict 时，一旦会话里没被调用过就会被 cleanup 淘汰、被 restrict 挡在请求工具面之外 —— billion-context 代理判定 `surface=off`，压缩提醒 ARMED-SUPPRESSED、自动压缩链路失明。
+
+v0.9.1 起它们与自工具同级：
+
+- **恒进 allow**：不受 cleanup 淘汰、不进清理候选、不进死 schema 分母；
+- **显式 deny 也绕不过**：`defaultDeny` 写它们的名字无效（与自工具同口径）；
+- **工具图**里单独成段（「上下文管理工具（常驻在场，不归开关管）」），模型能看见它们不受开关管；
+- **逃生门**：`contextTools: []` 整体退回旧行为（按普通工具参与 restrict/cleanup）。
+
+一句话：开关工具管「可以开关的工具」，上下文管理工具是「永远在场的基础设施」。
+
 ## 配置
 
 ```yaml
@@ -110,6 +124,7 @@ coreTools: []                                   # 默认留空=自适应：先�
                                                 # weather / acp_* / dsh_browser_* 永不入选；挑不到才退回两个自工具 + warn
 defaultAllow: []                                # 会话默认允许（模式）
 defaultDeny: []                                 # 会话默认禁止（模式），优先于 allow
+contextTools: [compress, decompress, search_context, acp_status]  # 常驻放行的上下文管理工具（v0.9.1）；[] = 退回按普通工具管理
 turnScoped: true                                # true = 临时开关轮末回收
 groups: { web: [...], browser: [...], ... }     # 分组名 → 工具名列表
 enabled: true
@@ -190,7 +205,7 @@ token 估算口径（v0.6.0 起）：CJK 1.5 token/字 + 其余 0.25 token/字 �
 并在本轮冲刷后补跑一次，自激那轮 `allow` 不变、不会成环。
 契约用例见 `tests/known-sync.test.mjs`（H1–H7）。
 
-> 指标口径：插件自身的 `tool_permission`/`tool_toggle`（`SELF_TOOLS`）永远放行，
+> 指标口径：插件自身的 `tool_permission`/`tool_toggle`（`SELF_TOOLS`）与上下文管理工具（`contextTools`，v0.9.1）永远放行，
 > 但**不进清理候选、也不进死 schema 的分母**——模型不调用它们是设计使然，
 > 算进去只会把 5% 阈值往坏处推、并掩盖真实死重。
 
@@ -249,7 +264,7 @@ cleanup.ts 实际枚举：`core` · `core-grace` · `pinned` · `explicit` · `i
 
 #### 口径（防误读，写进导出脚注）
 
-- costClass 四类：`attributable`（继承工具，restrict/cleanup 隐藏后省下的算收益）/ `own-layer`（ops_*/dev_* 等绕过 restrict，固定成本）/ `self-tool`（tool_permission/tool_toggle，固定成本）/ `core-floor`（自适应核心集，固定成本）
+- costClass 四类：`attributable`（继承工具，restrict/cleanup 隐藏后省下的算收益）/ `own-layer`（ops_*/dev_* 等绕过 restrict，固定成本）/ `self-tool`（tool_permission/tool_toggle + 上下文管理工具，固定成本）/ `core-floor`（自适应核心集，固定成本）
 - **savedAttributableTokens** = attributable 且 status 非 visible 的工具 token 之和 —— 仅此计入收益
 - **fixedCostTokens** = ownLayer + selfTools + coreFloor，不参与节省计算
 - **baselineTokens** 仅参考列，不用于任何差值 —— 基线本身含 fixed cost，直接相减会把固定成本误算成节省
@@ -274,8 +289,8 @@ npm run tools:baseline                                  # 不传 --session 时�
 | 列 | 含义 |
 | --- | --- |
 | `toolDefinitionTokens` | `header.tools` **全量** chars/4 —— 模型当时真实支付的定义 token（参考基线） |
-| `deadSchemaDenominator` | 剔除 `SELF_TOOLS`（`tool_permission`/`tool_toggle`）后的 chars/4 —— **死 schema 占比只用这个分母**，与 `diagnostics` 同口径 |
-| `selfToolsExcluded` | 实际命中的内部工具数；`0` 表示该会话里插件未启用（两列相同不是漏算） |
+| `deadSchemaDenominator` | 剔除 `SELF_TOOLS` 与 `contextTools`（常驻基础设施）后的 chars/4 —— **死 schema 占比只用这个分母**，与 `diagnostics` 同口径 |
+| `selfToolsExcluded` | 实际命中的常驻基础设施工具数（自工具 + 上下文管理工具）；`0` 表示该会话里插件未启用（两列相同不是漏算） |
 | `turnSource` | `turn/start` / `header-fallback` / `renumbered` —— 每行 `turn` 的来源，可审计 |
 
 `turn` 编号规则：`turn/start` 与 `tool/call` 自带同一套编号，`request/header` 没有 turn，

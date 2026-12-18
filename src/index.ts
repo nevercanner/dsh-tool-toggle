@@ -55,8 +55,8 @@ export const inject = ['tools', 'agents', 'systemPrompt']
  * 同时不进清理候选、不进死 schema 的分母 —— 它们是基础设施，
  * 不是「模型可能用到的工具」，算进去只会让指标失真。
  */
-export { SELF_TOOLS } from './constants.js'
-import { SELF_TOOLS } from './constants.js'
+export { SELF_TOOLS, DEFAULT_CONTEXT_TOOLS } from './constants.js'
+import { SELF_TOOLS, DEFAULT_CONTEXT_TOOLS } from './constants.js'
 import { renderToolGraph } from './graph.js'
 import type { GraphDependency } from './graph.js'
 
@@ -111,6 +111,17 @@ export const Config = z.object({
   coreTools: z
     .array(z.string())
     .default([]),
+  /**
+   * 上下文管理工具（billion-context 的 compress/decompress/search_context/acp_status 等）：
+   * 与 SELF_TOOLS 同级的常驻基础设施 —— 永远放行、绕过 deny、不进清理候选。
+   *
+   * 病灶（v0.9.1 修复）：它们曾是普通工具，默认被 restrict 隐藏 → 请求工具面里没有
+   * compress → billion-context 判定 surface=off，压缩提醒 ARMED-SUPPRESSED 发不出去，
+   * 后台自动压缩同样拿不到工具面。清空此列表可退回「按普通工具对待」。
+   */
+  contextTools: z
+    .array(z.string())
+    .default([...DEFAULT_CONTEXT_TOOLS]),
   /** 分组定义：group -> 工具名列表（tool_toggle 打开一组 = 放行这组） */
   groups: z
     .dict(z.array(z.string()))
@@ -385,6 +396,8 @@ export const Config = z.object({
 export interface PluginConfig {
   enabled: boolean
   coreTools: string[]
+  /** 上下文管理工具：常驻放行、绕过 deny、不进清理候选（缺省取 DEFAULT_CONTEXT_TOOLS） */
+  contextTools?: string[]
   groups: Record<string, string[]>
   defaultAllow: string[]
   defaultDeny: string[]
@@ -736,6 +749,11 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
   }
 
   const states = new Map<string, AgentState>()
+  /**
+   * 上下文管理工具（billion-context 的 compress/decompress/search_context/acp_status 等）：
+   * 常驻放行的基础设施。宿主经 schemastery 解析后恒有值；测试/精简宿主直传 config 时兜底。
+   */
+  const CONTEXT_TOOLS: readonly string[] = config.contextTools ?? DEFAULT_CONTEXT_TOOLS
   // schema token 增量缓存（LRU 64）：键 allow 签名，值 { tokenEstimate, schemaHash }
   const schemaCache = createSchemaCache()
 
@@ -1126,6 +1144,10 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     // 插件自己的开关工具永远放行：否则「关得太多」时模型连 tool_permission 都看不见，
     // 会话就被锁死在收窄后的集合里，再也开不回来。
     for (const name of SELF_TOOLS) allow.add(name)
+    // 上下文管理工具永远放行：它们是压缩链路的基础设施（billion-context 的 nudge 与
+    // 后台自动压缩都检查「请求工具面里有没有 compress」）。默认隐藏 → surface=off →
+    // 提醒 ARMED-SUPPRESSED、自动压缩失明。清空 config.contextTools 可退回普通对待。
+    for (const name of CONTEXT_TOOLS) allow.add(name)
     const allowEntries = new Set<string>([
       ...(config.defaultAllow ?? []),
       ...state.policyAllow,
@@ -1148,7 +1170,13 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       // 当「本安装形态不存在」滤掉 → 模型看不见 tool_permission → 再也开不回来，
       // 等于把自己锁在门外。新增滤除逻辑时先确认：它在 SELF_TOOLS 豁免之后运行吗？
       // 它会覆盖前面的豁免吗？
-      const dropped = [...allow].filter((name) => !restrictable.has(name) && !SELF_TOOLS.includes(name))
+      // CONTEXT_TOOLS 不豁免此段：它们若真在本安装形态（restrictable 里），上面的
+      // 恒放行段已把它们放进 allow；不在（精简宿主/未装 billion-context）时按
+      // 「本安装形态不存在」滤掉并 warn，否则 restrict() 见到未知 global 直接抛错，
+      // 整个收窄作废。它们只豁免 cleanup/候选/死 schema 分母，不豁免存在性校验。
+      const dropped = [...allow].filter(
+        (name) => !restrictable.has(name) && !SELF_TOOLS.includes(name),
+      )
       if (dropped.length > 0) {
         ctx.logger?.warn?.(`[dsh-tool-toggle] allow names not present in this install, dropped: ${dropped.join(', ')}`)
         for (const name of dropped) allow.delete(name)
@@ -1171,7 +1199,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       // 它们就会在 compile() 最后一步被删掉，模型再也开不回来。
       // 实测：turn22 seq3013->3027、turn26 seq3631->3807 两次丢失，中间均无 tp 调用，
       // 且都发生在回合边界（applyTo 重算）时。
-      if (SELF_TOOLS.includes(name)) continue
+      if (SELF_TOOLS.includes(name) || CONTEXT_TOOLS.includes(name)) continue
       if (denyPatterns.some((pattern) => matchesTool(name, pattern))) allow.delete(name)
     }
     // schema token 增量缓存：allow 签名命中且 schema 哈希未变 → 跳过逐工具估算。
@@ -1530,11 +1558,15 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       if (!calledThisTurn.includes(call.name)) calledThisTurn.push(call.name)
     }
 
-    // 死 schema 的分母不含插件自身的开关工具（见 SELF_TOOLS）：它们是基础设施，
+    // 死 schema 的分母不含基础设施工具（SELF_TOOLS + CONTEXT_TOOLS）：它们是常驻设施，
     // 模型「没调用」是设计使然，算进去只会把 5% 阈值往坏处推、也掩盖真实死重。
     const schemas = agent?.ctx?.tools?.schemas?.(agent) ?? []
     const enabledTools = (Array.isArray(schemas) ? schemas : [])
-      .filter((definition: { name?: string }) => !SELF_TOOLS.includes(String(definition?.name ?? '')))
+      .filter(
+        (definition: { name?: string }) =>
+          !SELF_TOOLS.includes(String(definition?.name ?? '')) &&
+          !CONTEXT_TOOLS.includes(String(definition?.name ?? '')),
+      )
       .map(tokensOfDefinition)
       .sort((left, right) => right.estimatedDefinitionTokens - left.estimatedDefinitionTokens)
     const totalTokens = enabledTools.reduce(
@@ -1717,9 +1749,10 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       )
     }
 
-    // 自身的开关工具不是「会话工具」：不进候选，否则它们会以 0 分进 forceDenied，
-    // 面板 released 里凭空多出两个内部工具（allow 里仍永远放行，所以只污染展示与指标）。
-    const names = [...known].filter((name) => !SELF_TOOLS.includes(name))
+    // 基础设施工具（开关工具 + 上下文管理工具）不是「会话工具」：不进候选，否则它们会以
+    // 0 分进 forceDenied —— allow 里仍永远放行，所以只污染展示与指标（compress 这类若被
+    // 卸掉，billion-context 的压缩提醒/自动压缩会重新失明）。
+    const names = [...known].filter((name) => !SELF_TOOLS.includes(name) && !CONTEXT_TOOLS.includes(name))
     // 「模型本轮明确点名」的廉价近似：query 里出现完整工具名或它的短名。
     // 阶段五会把这里换成 detectExplicitToolIntent(reply, catalog) 的严格判定。
     const lowered = history.query.toLowerCase()
@@ -2439,6 +2472,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
         groups: config.groups,
         ptcNote: true,
         selfTools: SELF_TOOLS,
+        contextTools: CONTEXT_TOOLS,
         coreTools: config.coreTools,
         cleanup: {
           enabled: (config.cleanup?.enabled ?? true) !== false,
@@ -2455,7 +2489,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       // 30. graphVersion：工具图内容（分组 + 清理参数）的短哈希 —— 模型可感知「图变了」，
       // 配合 decision 归因排查「模型为什么不知道某工具」时有据可查。
       const graphVersion = createHash('sha256')
-        .update(JSON.stringify({ groups: config.groups, cleanup: config.cleanup, coreTools: config.coreTools }))
+        .update(JSON.stringify({ groups: config.groups, cleanup: config.cleanup, coreTools: config.coreTools, contextTools: CONTEXT_TOOLS }))
         .digest('hex').slice(0, 8)
       const sectionWithVersion = section.endsWith('\n') ? section + 'graphVersion: ' + graphVersion + '\n' : section + '\ngraphVersion: ' + graphVersion + '\n'
       // 宿主 section API 是具名对象形态（name + text），与 dsh-genui / dsh-tencent-docs 一致；
