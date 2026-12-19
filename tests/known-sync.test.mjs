@@ -194,6 +194,24 @@ function makeHost() {
   check('H7 SELF_TOOLS 仍是两个内部开关工具', SELF_TOOLS.length === 2 && SELF_TOOLS.includes('tool_permission') && SELF_TOOLS.includes('tool_toggle'), SELF_TOOLS.join(','))
 }
 
+
+// ── H8：空 coreTools 的运行时自愈（宿主有 read/edit/skill/todo_write，但注册表尚未登记）──
+{
+  // 无显式 coreTools：编译器必须从宿主 restrictable 里认出四个基础工具并自动核心放行。
+  // 回归真实会话失败：pickCore 曾把核心集塌缩成只剩 SELF_TOOLS，导致用户看到的四个工具根本无法开关。
+  const host = makeHost()
+  apply(host.ctx, { ...BASE_CONFIG, coreTools: [] })
+  host.emit('agent/created', { agent: host.makeAgent('empty-core') })
+  await tick()
+  const allow = host.allows.get('empty-core') ?? []
+  check('H8 空 coreTools 时四个基础工具仍自动进入核心 allow',
+    ['read', 'edit', 'todo_write', 'skill'].every((name) => allow.includes(name)),
+    `allow=${allow.join(',')}`)
+  check('H8 不再告警「没有可自动放行的基础工具」',
+    host.warns.every((message) => !message.includes('没有可自动放行的基础工具')),
+    `warns=${JSON.stringify(host.warns)}`)
+}
+
 const failed = results.filter((item) => !item.ok)
 for (const item of results) {
   if (item.ok) console.log(`PASS  ${item.name}${item.extra ? ` — ${item.extra}` : ''}`)

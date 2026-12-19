@@ -1,3 +1,9 @@
+## 0.10.1
+
+- 修复空 `coreTools` 时 `pickCore` 核心集塌缩：宿主实际提供 `read`/`edit`/`skill`/`todo_write` 但插件内注册表尚未登记分布元数据时，会在 `pickCore` 里把 restrictable 中存在的默认核心工具补登记 core/autopick 角色后再走选择链；不再只剩 SELF_TOOLS，也不再误报“没有可自动放行的基础工具”。
+- 新增 `known-sync` H8 回归：空 coreTools 下四个基础工具自动进入核心 allow 且无相关告警。
+- 打包 `files` 加入 `tool-catalog`/`tool-registry`（lib 与 src），修复 0.10.0 打包漏掉运行时依赖文件的问题。
+
 ## 0.10.0
 
 - 工具名单改为运行时注册表：主程序不再硬编码任何工具名列表，新增工具通过 `registerTool()` 注册即可被识别，无需改主程序。

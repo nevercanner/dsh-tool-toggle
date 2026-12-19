@@ -322,9 +322,9 @@ export const Config = z.object({
         .object({
           enabled: z.boolean().default(true),
           /** own-layer 前缀表（与 dashboard.ts 的 OWN_LAYER_PREFIXES 同源口径） */
-          prefixes: z.array(z.string()).default(DEFAULT_OWN_LAYER_PREFIXES),
+          prefixes: z.array(z.string()).default([...DEFAULT_OWN_LAYER_PREFIXES]),
         })
-        .default({ enabled: true, prefixes: DEFAULT_OWN_LAYER_PREFIXES }),
+        .default({ enabled: true, prefixes: [...DEFAULT_OWN_LAYER_PREFIXES] }),
       /**
        * 来源级先验（巨会话地板）：新接入工具若来源前缀（如 mcp__rea__）在跨会话
        * 历史 JSONL 里的调用率低于 threshold，直接判 dropped（reason="source-prior"），
@@ -1115,6 +1115,16 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     const configuredCore = config.coreTools ?? []
     if (configuredCore.length > 0) return configuredCore
     if (!restrictable) return registry.coreCandidates()
+    // 运行时校验：宿主已直接提供 read/edit/skill/todo_write 等工具但插件注册表尚未登记角色时，
+    // coreCandidates() 为空、autopicks() 也找不到显式条目，导致默认核心集塌缩成只剩 SELF_TOOLS。
+    // 这是旧版 "本安装形态没有可自动放行的基础工具" 日志与四个工具无法开关的直接病灶。
+    // 把 restrictable 里存在的基础工具补登记核心/自动补角色，再走既有选择链。
+    for (const name of DEFAULT_CORE_CANDIDATES) {
+      if (restrictable.has(name) && !registry.has(name)) {
+        registry.ensure(name)
+        registry.markRoles(name, ['core', 'autopick'])
+      }
+    }
     const corePresent = registry.coreCandidates().filter((name) => restrictable.has(name))
     if (corePresent.length > 0) return corePresent
     const picked = registry.autopicks(restrictable, DEFAULT_AUTOPICK_LIMIT)
@@ -1358,7 +1368,14 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       const knownNow = knownOf(agentId)
       const removed = (state.applied ?? '').split('\u0000').filter((name) => name !== '' && !knownNow.has(name) && !isSelfTool(name))
       for (const name of removed) {
-        state.extra.delete(name)
+        // 修 3（2026-12-19）：会话级 extra 不再随工具临时消失而清除。
+        // 病灶：注入器 watchdog 重注册/卸载窗口里工具从 known 短暂消失，
+        // sync 把「会话追加」一起删掉 —— 用户 scope=session 的显式意图
+        // （如 on dsh_bus_reply scope=session）被 transient churn 吞掉，
+        // 工具再也进不了可见面（实测：delegate 会话 reply 全部未投递）。
+        // 会话级 extra 由 compile() 按 restrictable 自动滤除（真不存在时
+        // 不会进 allow，也不会抛 unknown global），重新注册后自动恢复；
+        // 回收只留给显式 reset。turn 级（本轮临时）仍按原语义清除。
         state.turnExtra.delete(name)
       }
       // 38：来源在线校验 —— 该批整体消失，给来源前缀累计消失计数（同来源同轮只计一次）
