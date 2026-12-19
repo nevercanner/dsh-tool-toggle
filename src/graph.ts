@@ -92,9 +92,12 @@ export function renderToolGraph(o: ToolGraphOptions): string {
     lines.push('')
   }
   if (o.ptcNote !== false) {
-    lines.push('### 程序绑定平面（PTC）')
-    lines.push('read/edit/pwsh 等核心工具在 PTC 形态会话里由程序在会话内绑定，**不进入 tools 服务**——不受本插件开关/清理控制，由该会话的程序定义决定。')
-    lines.push('本插件只管层注册工具（nebula、注入的插件工具等 inherited 注册）：它们可正常开关。')
+    lines.push('### 程序绑定平面（PTC）：用 run_code 间接调用'
+    lines.push('PTC 会话由 run_code 程序调用程序内绑定的核心工具（如 read/edit/skill/todo_write、pwsh 等；是否在场看本次 run_code 声明）。适配器不做重命名时沿用原名；仅以 run_code 提供的绑定为准。它们不进入 tools 服务，不受本插件开关/清理控制；tool_permission 只管理层注册工具（如 nebula、注入的插件工具）。')
+    lines.push('调用格式：在 run_code 的程序里 `await tools.<工具名>(参数对象)`，例如 `const r = await tools.read({ ... });`。参数名、必填项、类型及返回结构看本次绑定声明；不要把 shell 命令直接当参数传给 read/edit，也不要把参数对象写成 JSON 字符串。层注册工具在同一程序内用同一入口调用。')
+    lines.push('读改写：直接用 tools.read / tools.edit / tools.skill / tools.todo_write，不要绕去 shell 模拟文件读写或 skill 加载。先检查返回内容；需要后续步骤的数据就保存到 JS 变量，由程序末尾返回或打印有用的结果，不必把整段文件回传。工具拒绝、权限或运行错误须按返回/异常实际报告，未查证的结果不能称为已成功。')
+    lines.push('限制：程序可用语法、沙箱、超时和子调用配额以 run_code 的声明为准；单次失败无需自动重试整段程序。超限时直接拆成多次较小的调用，把上一步需要的路径、行号等少量信息带入下一次。`cua_run_code` 是独立的电脑操作入口，不是四个核心工具的通称。')
+    lines.push('提示词范围：本图在加载时生成，是静态说明，不含该会话此刻的绑定表、开关状态或调用结果；使用前对照 run_code 实际绑定，动态权限用 tool_permission action:"list" 查看。')
     lines.push('')
   }
   lines.push('### 怎么申请工具')

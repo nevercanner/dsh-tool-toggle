@@ -18,6 +18,16 @@ const base = {
 
 const g = renderToolGraph(base)
 
+// PTC 静态调用方法：四个程序绑定工具与层注册工具的入口、状态和结果口径。
+for (const name of ['read', 'edit', 'skill', 'todo_write']) {
+  check(`PTC 静态说明含 ${name}`, g.includes(`tools.${name}`))
+}
+check('PTC 调用入口是 await tools.<name>(args)', g.includes('await tools.<工具名>(参数对象)') && g.includes('const r = await tools.read'))
+check('PTC 层注册工具走同一入口且仍可开关', g.includes('tool_permission 只管理层注册工具') && g.includes('层注册工具在同一程序内用同一入口调用'))
+check('动态绑定、状态和结果须实查', g.includes('是静态说明') && g.includes('不含该会话此刻的绑定表、开关状态或调用结果') && g.includes('action:"list"'))
+
+
+
 check('常驻开关工具在图里', g.includes('常驻：tool_permission / tool_toggle'))
 check('分组清单在图里（申请入口）', g.includes('rea: rea-mcp') && g.includes('browser: dsh_browser_'))
 check('核心集为空时标「自适应」而不是编名字', g.includes('核心集（自适应'))
@@ -32,7 +42,8 @@ check('deny 永远赢写进图', g.includes('deny 永远赢'))
 check('人用的常驻插件（提示词增强/提问引导）标为不关', g.includes('常驻开启（人用的') && g.includes('提示词增强') && g.includes('提问引导'))
 
 // cleanup.enabled=false → 不渲染自动清理行，改渲染「已关闭」说明
-const off = renderToolGraph({ ...base, cleanup: { ...base.cleanup, enabled: false } })
+const off = renderToolGraph({ ...base, ptcNote: false, cleanup: { ...base.cleanup, enabled: false } })
+check('ptcNote:false 不输出绑定指引', !off.includes('### 程序绑定平面（PTC）') && !off.includes('tools.read') && !off.includes('调用格式'))
 check('cleanup.enabled=false → 明示自动清理已关闭', off.includes('自动清理已关闭') && !off.includes('每轮请求前自动清理'))
 
 // coreTools 显式 → 渲染名字而不是自适应
@@ -53,6 +64,7 @@ const withCtx = renderToolGraph({ ...base, contextTools: ['compress', 'decompres
 check('上下文管理工具单独成段', withCtx.includes('### 上下文管理工具（常驻在场，不归开关管）：compress / decompress / search_context / acp_status'))
 check('上下文管理工具段注明不受开关管', withCtx.includes('永远在场'))
 check('未配置 contextTools → 不渲染该段', !g.includes('上下文管理工具'))
+
 
 let pass = 0
 for (const r of results) { if (r.ok) pass++ }
