@@ -24,6 +24,11 @@ for (const name of ['read', 'edit', 'skill', 'todo_write']) {
 }
 check('PTC 调用入口是 await tools.<name>(args)', g.includes('await tools.<工具名>(参数对象)') && g.includes('const r = await tools.read'))
 check('PTC 层注册工具走同一入口且仍可开关', g.includes('tool_permission 只管理层注册工具') && g.includes('层注册工具在同一程序内用同一入口调用'))
+check('dev 工具走工具层注册而非程序绑定', g.includes('dsh-super-injector') && g.includes('ctx.tools.register') && g.includes('不是 PTC 程序内绑定'))
+check('dev 工具受 toggle 控制，说明实际注册前提与动态状态', g.includes('受本插件的开关/清理控制') && g.includes('宿主将其注册在可 restrict 的工具层') && g.includes('不能据此断言它们在加载时都存在或本轮在场'))
+check('dev 工具在 PTC 内同样经 run_code 绑定调用', g.includes('同样用本次 `run_code` 的 `tools.<工具名>(参数对象)` 调用') && g.includes('不另走电脑工具入口'))
+check('只点名 dev 系列，不虚构逐个工具清单或自开关身份', g.includes('`dev_*` 工具') && !g.includes('tools.dev_inject_plugin') && g.includes('不是本插件自带的开关工具'))
+
 check('动态绑定、状态和结果须实查', g.includes('是静态说明') && g.includes('不含该会话此刻的绑定表、开关状态或调用结果') && g.includes('action:"list"'))
 
 
@@ -44,6 +49,7 @@ check('人用的常驻插件（提示词增强/提问引导）标为不关', g.i
 // cleanup.enabled=false → 不渲染自动清理行，改渲染「已关闭」说明
 const off = renderToolGraph({ ...base, ptcNote: false, cleanup: { ...base.cleanup, enabled: false } })
 check('ptcNote:false 不输出绑定指引', !off.includes('### 程序绑定平面（PTC）') && !off.includes('tools.read') && !off.includes('调用格式'))
+check('ptcNote:false 同时不输出 dev 工具说明', !off.includes('dsh-super-injector') && !off.includes('ctx.tools.register'))
 check('cleanup.enabled=false → 明示自动清理已关闭', off.includes('自动清理已关闭') && !off.includes('每轮请求前自动清理'))
 
 // coreTools 显式 → 渲染名字而不是自适应
