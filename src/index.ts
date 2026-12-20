@@ -11,7 +11,7 @@
  * 被过滤掉的工具既不进 schema 也不进 lookup。
  *
  * 开关存在 agent session 的 plugin 记录里（按 agent 隔离），
- * 重启会话后回到默认集合；显式"常开"的会写进 config 的 alwaysOn。
+ * 重启会话后回到默认集合（核心工具 + dev_* 默认常驻）；临时开关在轮末回收。
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { createHash } from 'node:crypto'
@@ -120,13 +120,26 @@ export {
   type ToolTrait,
 } from './tool-catalog.js'
 
+/**
+ * 默认常驻的开发工具模式（dsh-super-injector 的 dev_*）。
+ *
+ * 新会话里这些工具尚未被调用，普通清理会把它们当死 schema forceDenied，
+ * 模型随后误判「dev 工具坏了」。默认同时放进 defaultAllow（展开成真实工具名）
+ * 与 cleanup.protect（pinned，永不自动卸载）；它们仍可被显式 off/deny，
+ * 与 self/context 基础设施的「绕过 deny」不同。两项都显式设为 [] 即回到旧行为。
+ */
+export const DEFAULT_DEV_TOOL_PATTERNS = ['dev_*'] as const
+
 /** 默认核心工具：不确定就留空的分类，工具名写全名 */
 export const Config = z.object({
   /** 总开关：false 时本插件完全不生效（回归原始全量 schema） */
   enabled: z.boolean().default(true),
-  /** 默认放行的工具名（未列出的工具默认隐藏） */
-  // 默认只暴露 4 个最高频工具，其余按需打开。
-  // 旧默认是 12 个：短会话里 6–8 个从没被调用，等于每轮白付这笔 schema（fixture 实测 39.87% 死重）。
+  /**
+   * 默认放行的工具名/模式（未列出的工具默认隐藏）。
+   * coreTools 只暴露最高频的工具；dev_* 默认经此白名单展开，新会话无需先申请。
+   * 显式 [] 可关闭这项默认（与 cleanup.protect 一起关闭才回到旧行为）。
+   */
+  // 旧默认是 12 个 core：短会话里 6–8 个从没被调用，等于每轮白付这笔 schema（fixture 实测 39.87% 死重）。
   coreTools: z
     .array(z.string())
     .default([]),
@@ -150,7 +163,7 @@ export const Config = z.object({
    *
    * 与 `tool_permission` 的会话级默认叠加，优先级：禁止 > 允许 > coreTools。
    */
-  defaultAllow: z.array(z.string()).default([]),
+  defaultAllow: z.array(z.string()).default([...DEFAULT_DEV_TOOL_PATTERNS]),
   defaultDeny: z.array(z.string()).default([]),
   /**
    * 临时打开/禁止是否只作用于**当前一轮**：
@@ -203,8 +216,11 @@ export const Config = z.object({
       lookbackTurns: z.number().default(5),
       /** 低于该分数即卸载（0–1） */
       dropThreshold: z.number().min(0).max(1).default(0.5),
-      /** 显式 pin：永不自动卸载（工具名/前缀/分组，写法同 names） */
-      protect: z.array(z.string()).default([]),
+      /**
+       * 显式 pin：永不自动卸载（工具名/前缀/分组，写法同 names）。
+       * 默认含 dev_*：未调用的开发工具也保留；显式 [] 关闭保护。
+       */
+      protect: z.array(z.string()).default([...DEFAULT_DEV_TOOL_PATTERNS]),
       /**
        * coreTools 是否永久豁免清理。
        *
@@ -359,7 +375,7 @@ export const Config = z.object({
       enabled: true,
       lookbackTurns: 5,
       dropThreshold: 0.5,
-      protect: [],
+      protect: [...DEFAULT_DEV_TOOL_PATTERNS],
       protectCore: false,
       coreGrace: 0.5,
       pendingExpiryTurns: 2,
@@ -513,8 +529,26 @@ type ToolsService = {
 }
 
 /** 该 agent 可见工具名（0.3.0 的 visible()；缺失时退回 names().known，再缺失返回空集） */
+const toolsForScope = (ctx: AppContext, agent: unknown): ToolsService | undefined => {
+  // DSH 0.3.0 visible(scope) 返回派生 Map 视图；不是普通 Map 实例，可用 entries 判断。
+  // 同一个 Agent 可通过 ctx.tools 按 scope 取值，不要依赖服务包装对象是否相等。
+  const views: unknown[] = [ctx]
+  for (const obj of views) {
+    if (!obj) continue
+    try {
+      const service = (obj as AppContext).tools
+      if (!service) continue
+      const visible = service.visible?.(agent)
+      if (visible instanceof Map) return service
+      if (visible && typeof (visible as { keys?: unknown }).keys === 'function') return service
+    } catch { /* 无作用域实现，维持既有兼容路径。 */ }
+  }
+  return undefined
+}
+
+/** 该 agent 可见工具名（0.3.0 的 visible()；缺失时退回 names().known，再缺失返回空集） */
 const visibleNamesOf = (ctx: AppContext, agent: unknown): Set<string> => {
-  const tools = ctx.tools
+  const tools = toolsForScope(ctx, agent)
   if (!tools) return new Set()
   try {
     const map = tools.visible?.(agent)
@@ -529,7 +563,7 @@ const visibleNamesOf = (ctx: AppContext, agent: unknown): Set<string> => {
 
 /** 该 agent 的工具全表（可被 restrict 命名的名字 + 自身注册） */
 const knownNamesOf = (ctx: AppContext, agent: unknown): Set<string> => {
-  const tools = ctx.tools
+  const tools = toolsForScope(ctx, agent)
   if (!tools) return new Set()
   try {
     const names = tools.names?.(agent)
@@ -542,7 +576,7 @@ const knownNamesOf = (ctx: AppContext, agent: unknown): Set<string> => {
 
 /** 该 agent 可被 restrict({allow}) 命名的继承工具名 */
 const restrictableNamesOf = (ctx: AppContext, agent: unknown): Set<string> | undefined => {
-  const tools = ctx.tools
+  const tools = toolsForScope(ctx, agent)
   if (!tools) return undefined
   try {
     const names = tools.names?.(agent)
@@ -1154,6 +1188,9 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     const restrictable = restrictableNamesOf(ctx, agent)
     if (!restrictable) return false
     const visible = visibleNamesOf(ctx, agent)
+    // 只有真正的工具层（没有 run_code 程序入口）才有可限制的继承工具。
+    // PTC 的程序绑定可能是同名投影，不能用名字差集判断它是原生注册层。
+    if (!restrictable.has('run_code')) return false
     return [...visible].some((name) => name !== 'run_code' && !restrictable.has(name))
   }
 
@@ -1183,7 +1220,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     // 提醒 ARMED-SUPPRESSED、自动压缩失明。清空 config.contextTools 可退回普通对待。
     for (const name of contextToolNames()) allow.add(name)
     const allowEntries = new Set<string>([
-      ...(config.defaultAllow ?? []),
+      ...(config.defaultAllow ?? DEFAULT_DEV_TOOL_PATTERNS),
       ...state.policyAllow,
       ...state.extra,
       ...state.turnExtra,
@@ -1309,7 +1346,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
         expiry: createExpiryState(),
         /** 初值 -1：宿主 seq 从 1 起时等价于「还没消费过」；若宿主改成从 0 起，seq=0 也不会被静默跳过 */
         expiryCursor: -1,
-        pinned: new Set<string>(config.cleanup?.protect ?? []),
+        pinned: new Set<string>(config.cleanup?.protect ?? DEFAULT_DEV_TOOL_PATTERNS),
         warmup: new Map<string, number>(),
         activeWarmup: new Set<string>(),
         recentCalls: [],
@@ -1857,6 +1894,13 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       if (seenTurn === 0) state.newlyConnected.set(name, turn)
     }
     const appliedNow = state.applied ? state.applied.split('\u0000') : []
+    // pin 是「永不自动卸载」，也要挡住 source-prior / transient 这两条自动判死支路。
+    // 只靠 appliedNow 不够：显式 protect 的工具可能本来就未打开；默认 dev_* 则由
+    // defaultAllow 打开，两道保护相互独立。
+    const pinnedForCleanup = new Set<string>([
+      ...state.pinned,
+      ...expandEntries(agentId, new Set(cleanupConfig.protect ?? DEFAULT_DEV_TOOL_PATTERNS), known),
+    ])
     const sourceDropped = new Set<string>()
     if (sourcePriors) {
       const priorThreshold = Math.max(0, Number(cleanupConfig.sourcePrior?.threshold ?? 0.05) || 0)
@@ -1865,7 +1909,8 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
         if (seenTurn === undefined || seenTurn === 0 || turn - seenTurn > 1) continue
         const prior = sourcePriorOf(name, sourcePriors)
         if (prior === undefined || prior >= priorThreshold) continue
-        // S4 幂等：已在 allow（显式打开过）的工具不 drop —— 用户意图优先于先验
+        // pin 永不自动卸载；「已在 allow」同样优先于先验（S4 幂等）。
+        if (pinnedForCleanup.has(name)) continue
         if (appliedNow.includes(name)) continue
         sourceDropped.add(name)
       }
@@ -1875,7 +1920,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     const transientNames = new Set<string>()
     if (cleanupConfig.transientSource?.enabled === true) {
       const threshold = Math.max(1, Number(cleanupConfig.transientSource.threshold ?? 2) || 2)
-      const fresh = names.filter((name) => !appliedNow.includes(name))
+      const fresh = names.filter((name) => !appliedNow.includes(name) && !pinnedForCleanup.has(name))
       const transient = transientDrops(fresh, state.transientSources, threshold)
       for (const name of transient.dropped) {
         sourceDropped.add(name)
@@ -1993,7 +2038,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       core: pickCore(agentId),
       protectCore: cleanupConfig.protectCore === true,
       coreGrace: cleanupConfig.coreGrace ?? 0.5,
-      pinned: [...new Set([...state.pinned, ...expandEntries(agentId, new Set(cleanupConfig.protect ?? []), known)])],
+      pinned: [...pinnedForCleanup],
       explicit,
       pending: inflight,
       chain: history.chain,
@@ -2045,7 +2090,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     }
   } catch { /* 校验失败不阻塞启动 */ }
   const cleanupConfig = config.cleanup
-    ?? { enabled: true, lookbackTurns: 5, dropThreshold: 0.5, protect: [], protectCore: false, coreGrace: 0.5, pendingExpiryTurns: 2, expiry: { mode: 'call', stableTurns: 2 } }
+    ?? { enabled: true, lookbackTurns: 5, dropThreshold: 0.5, protect: [...DEFAULT_DEV_TOOL_PATTERNS], protectCore: false, coreGrace: 0.5, pendingExpiryTurns: 2, expiry: { mode: 'call', stableTurns: 2 } }
   // 来源先验只读一次（文件是离线预聚合的，运行期零写入）；失败 fail-open=undefined
   let sourcePriorsCache: SourcePriors | undefined
   let priorsLoaded = false
@@ -2404,7 +2449,8 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
         if (restrictableSet0) {
           for (const t of targets) {
             if (t.startsWith('group:')) continue
-            if (!restrictableSet0.has(t)) ptcBlocked.push(t)
+            // PTC 可由工具层供应具名程序绑定，但其投影不等同于可控制的注册工具。
+            if (!restrictableSet0.has(t) && !(restrictableSet0.has('run_code') && visibleNamesOf(ctx, agent0).has(t))) ptcBlocked.push(t)
           }
         }
       } else if (args.action === 'policy') {
@@ -2488,7 +2534,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
           scoped: config.turnScoped !== false,
         },
         policy: {
-          allow: [...(config.defaultAllow ?? []), ...state.policyAllow].sort(),
+          allow: [...(config.defaultAllow ?? DEFAULT_DEV_TOOL_PATTERNS), ...state.policyAllow].sort(),
           deny: [...(config.defaultDeny ?? []), ...state.policyDeny].sort(),
           sessionOpened: [...state.extra].sort(),
           sessionClosed: [...state.denied].sort(),
@@ -2521,7 +2567,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
           dropThreshold: config.cleanup?.dropThreshold ?? 0.5,
           protectCore: config.cleanup?.protectCore ?? false,
           coreGrace: config.cleanup?.coreGrace ?? 0.5,
-          protect: config.cleanup?.protect ?? [],
+          protect: config.cleanup?.protect ?? [...DEFAULT_DEV_TOOL_PATTERNS],
         },
         dependencies: graphConfig.dependencies ?? [],
         humanPlugins: graphConfig.humanPlugins ?? [],
@@ -2555,6 +2601,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     description:
       'Alias of tool_permission. View or change which tools are exposed in THIS session: `action:"list"`; `action:"on"`/`"off"` with names/group — `scope:"turn"` (default) lasts only the current turn, `scope:"session"` until reset; `action:"policy"` for standing defaults; `action:"reset"` clears everything.',
   } as never)
+
 
   // 工具节省面板：Host 侧路由（prefix /tool-toggle）。数据源只读诊断 JSONL，
   // 不写、不触发任何工具开关；dashboard 关闭时整个路由不注册（404）。

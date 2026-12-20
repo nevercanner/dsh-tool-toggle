@@ -25,7 +25,7 @@ for (const name of ['read', 'edit', 'skill', 'todo_write']) {
 check('PTC 调用入口是 await tools.<name>(args)', g.includes('await tools.<工具名>(参数对象)') && g.includes('const r = await tools.read'))
 check('PTC 层注册工具走同一入口且仍可开关', g.includes('tool_permission 只管理层注册工具') && g.includes('层注册工具在同一程序内用同一入口调用'))
 check('dev 工具走工具层注册而非程序绑定', g.includes('dsh-super-injector') && g.includes('ctx.tools.register') && g.includes('不是 PTC 程序内绑定'))
-check('dev 工具受 toggle 控制，说明实际注册前提与动态状态', g.includes('受本插件的开关/清理控制') && g.includes('宿主将其注册在可 restrict 的工具层') && g.includes('不能据此断言它们在加载时都存在或本轮在场'))
+check('dev 工具默认常驻且可显式管理，说明实际注册前提与动态状态', g.includes('受本插件的开关管理') && g.includes('宿主把工具注册在可 restrict 的工具层后') && g.includes('不会因零调用被自动清理') && g.includes('仍可显式 off/deny') && g.includes('不能据此断言它们在加载时都存在或本轮在场'))
 check('dev 工具在 PTC 内同样经 run_code 绑定调用', g.includes('同样用本次 `run_code` 的 `tools.<工具名>(参数对象)` 调用') && g.includes('不另走电脑工具入口'))
 check('只点名 dev 系列，不虚构逐个工具清单或自开关身份', g.includes('`dev_*` 工具') && !g.includes('tools.dev_inject_plugin') && g.includes('不是本插件自带的开关工具'))
 

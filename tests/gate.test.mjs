@@ -213,10 +213,12 @@ function makeHost(gateConfig) {
   const offOut = await tool.execute({ action: 'off', names: ['read'] }, { agent: { id: 'a1', ctx: host.ctx } })
   check('6h off 可执行且不抛错', offOut.note.includes('core=12'))
   const resetOut = await tool.execute({ action: 'reset' }, { agent: { id: 'a1', ctx: host.ctx } })
-  check('6i reset 后会话/本轮/policy 全清空',
+  // v0.10.2：defaultAllow 默认含 dev_*，reset 清会话覆盖后仍保留这一默认策略。
+  // 未安装的开发工具会被 restrict 层过滤，不会变成 allow 里的幽灵名字。
+  check('6i reset 后会话/本轮/policy 覆盖清空（默认 dev_* 仍在）',
     resetOut.policy.sessionOpened.length === 0 && resetOut.policy.sessionClosed.length === 0 &&
     resetOut.turn.opened.length === 0 && resetOut.turn.closed.length === 0 &&
-    resetOut.policy.allow.length === 0 && resetOut.policy.deny.length === 0)
+    resetOut.policy.allow.length === 1 && resetOut.policy.allow[0] === 'dev_*' && resetOut.policy.deny.length === 0)
 }
 
 // ── 6z) tool_permission：每轮默认工具 + 临时打开 ──

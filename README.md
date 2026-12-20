@@ -1,6 +1,6 @@
 # dsh-tool-toggle（`tool_permission`）
 
-DSH 会话内的**工具权限开关**：默认只暴露核心工具，其余按需打开——被隐藏的工具直接从请求 schema 里移除，省掉每轮的 schema token。
+DSH 会话内的**工具权限开关**：默认只暴露核心工具与开发工具 `dev_*`，其余按需打开——被隐藏的工具直接从请求 schema 里移除，省掉每轮的 schema token。
 
 v0.2.0 起这层开关有了「每轮默认」语义：可以让某轮**临时**打开/禁止工具，轮末自动回收，不需要谁记得手动关回去。
 
@@ -25,6 +25,43 @@ v0.2.0 起这层开关有了「每轮默认」语义：可以让某轮**临时**
 - **查看现状**：动态部分（本轮 visible/hidden/released/expiring）走 `tool_permission action:"list"`，图只承载静态结构。
 
 配置（`graph`）：`enabled`（总开关）、`dependencies`（显式依赖）、`humanPlugins`（人用的常驻插件名单，默认两个）。
+
+## 开发工具 `dev_*` 默认常驻（新会话先读）
+
+`dsh-super-injector` 注入的 `dev_*` 是普通宿主工具，不是本插件的自开关，也不是 PTC 程序内绑定。0.10.2 起默认策略是 **`defaultAllow: ["dev_*"]` + `cleanup.protect: ["dev_*"]`**：
+
+- `defaultAllow` 把已注册的 `dev_*` 展开成真实工具名放进初始 allow；新接入的工具触发 `tools/change` 后也会自动补入，无需等模型先申请；
+- `cleanup.protect`（pinned）让零调用的 `dev_*` 永不进入 `forceDenied`，普通打分、`source-prior`、`transient-source` 都不能自动卸掉它们；`released` 不再出现无故消失的 dev 工具；
+- 它们仍然**可以被显式关闭**（`tool_permission action:"off"`、`defaultDeny` / policy deny）——这与 `tool_permission` / `tool_toggle`、上下文管理工具的强制常驻不同。需要完全回到旧的可清理行为，同时显式配置 `defaultAllow: []` 与 `cleanup.protect: []`。
+
+安装且宿主注册了这些工具时，默认每一轮都会为它们付 schema token；这是为了开发会话不再出现「重启/新会话后 dev 工具自动消失」的取舍。没有注册 `dev_*` 的安装形态不会被注入虚构的工具名。
+
+### 给新会话的提示词（可直接复制）
+
+```text
+本会话装有 dsh-super-injector。它的 dev_* 工具（如 dev_plugin_status、dev_injected_list、
+dev_inject_plugin、dev_uninject_plugin、dev_self_test）是宿主工具层的普通工具，默认由
+dsh-tool-toggle 常驻：defaultAllow 与 cleanup.protect 都包含 dev_*，新会话无需先申请，
+也不会因为尚未调用而被自动清理（released 里不应出现它们）。
+
+先直接查看你本轮真实可用的工具定义；需要确认开关状态时，用普通工具调用
+tool_permission {"action":"list"}：visible 是本轮实际可见，hidden 是已注册但被隐藏，
+released 是清理强制卸载，policy 是默认策略。不要把 cua_run_code 程序内的 tools 对象
+当作完整工具面来判定 dev_* 不存在；也不要把 dev_* 当作 run_code 的程序内绑定。
+
+若 visible 里没有 dev_* 但 hidden 里有：检查 policy deny / 显式 off，再用
+tool_permission {"action":"on","names":["dev_*"],"scope":"session"} 恢复，下一轮模型请求生效。
+若 hidden 里也没有：先查宿主是否加载了 dsh-super-injector、dev_plugin_status 是否正常
+（注入器维护用），以及当前 profile/插件 reload 状态；这是注册或加载问题，不是清理策略，
+不要靠反复等待或新建会话来碰运气。visible 里有但调用报错时，按实际错误排查工具实现，不要
+把它归因于开关。无论开关如何，真正运行注入/重载/卸载前仍按工具说明核对目标与参数。
+```
+
+### 工具图同步
+
+注入的系统提示词段也会写明：`dev_*` 经 `ctx.tools.register` 在工具层注册（不是自开关、
+不是 PTC 程序内绑定），默认 `defaultAllow` / `cleanup.protect` 常驻，缺失时先看动态
+`tool_permission action:"list"` 的 `visible` / `hidden`，再查宿主注册与 profile。
 
 ## 工具调用
 
@@ -108,7 +145,7 @@ restrict 生效 ≠ visible 压到 2–3。判据（2026-12-10 真实会话实�
 
 ### 哪些工具不需要 `protect`
 
-- **own-layer 工具（`ops_*` / `dev_*` / 插件自己注册的工具）**：restrict 的语义只过滤「这个 scope **继承**的东西」，自己注册的工具天然绕过。把它们写进 `protect` 是冗余的（无害，但会让人误以为 own-layer 需要 protect 才能保留）。
+- **真正绕过 restrict 的 own-layer 工具**：前提是宿主把它们注册在 agent 自己的层、不在 `restrictableNames` 里；这类工具天然绕过 restrict，写 `protect` 冗余。**不能把 `ops_*` / `dev_*` 一概归入这类**：例如 dsh-super-injector 注入的 `dev_*` 在真实宿主的可 restrict 工具层里，会被默认放行后按分数清理——0.10.2 起它们靠默认 `defaultAllow` + `cleanup.protect` 常驻（见上文「开发工具默认常驻」），而不是靠「own-layer 自动豁免」。以 `tool_permission action:"list"` 的 `hidden` / `released` 与实际 restrictable 集合为准。
 - **`tool_permission` / `tool_toggle`（SELF_TOOLS）**：永远放行，不需要 protect。
 - **上下文管理工具（`contextTools`，默认 `compress` / `decompress` / `search_context` / `acp_status`）**：压缩链路基础设施，与自工具同级常驻放行，不需要 protect（详见下节）。
 - 真正值得 pin 的是**会被 cleanup 打分装卸的高频继承工具**，如 `nebula`、`plugin_manager`、`edit`、`read`。
@@ -141,7 +178,7 @@ coreTools: []                                   # 默认留空=自适应：先�
                                                 # 交集为空时按「基础工具优先」自动补（精确名 read/edit/pwsh/bash/todo_write/skill →
                                                 # 前缀 ops_/dev_/agent_teams_/dsh_bus_/pipeline_/team_task_/file_/fs_），上限 4 个；
                                                 # weather / acp_* / dsh_browser_* 永不入选；挑不到才退回两个自工具 + warn
-defaultAllow: []                                # 会话默认允许（模式）
+defaultAllow: [dev_*]                           # 会话默认允许（模式）；默认放行已注册的 dev_* 开发工具，[] 关闭
 defaultDeny: []                                 # 会话默认禁止（模式），优先于 allow
 contextTools: [compress, decompress, search_context, acp_status]  # 常驻放行的上下文管理工具（v0.9.1）；[] = 退回按普通工具管理
 turnScoped: true                                # true = 临时开关轮末回收
@@ -155,7 +192,7 @@ cleanup:                                        # 每轮强制清理（阶段二
   enabled: true                                 # 关掉就退回「模型自主开关」
   lookbackTurns: 5                              # 打分的时间衰减窗口（轮）
   dropThreshold: 0.5                            # 低于该分即卸载（0~1）；默认 0.5 才收敛到 ≤5%
-  protect: []                                   # 永不清理的工具/分组（等价 pin）
+  protect: [dev_*]                              # 永不清理的工具/分组（等价 pin）；默认保护 dev_*（含先验/瞬态判死支路），[] 关闭
   protectCore: false                            # 默认 false：没在用的 core 也会被清
   coreGrace: 0.5                                # core 的宽松阈值乘子（0.5 = 只需一半分数就留）
   pendingExpiryTurns: 2                         # 未回调用在 chain 里的驻留期（轮）；0 = 永不回收
