@@ -130,6 +130,9 @@ export {
  */
 export const DEFAULT_DEV_TOOL_PATTERNS = ['dev_*'] as const
 
+/** 本机常驻的星云记忆工具（dsh-memory 的 nebula）：默认放行并 pin，避免每轮被 cleanup 判成死 schema 卸掉。可用显式 deny/off 关闭。 */
+export const DEFAULT_PERSISTENT_TOOL_PATTERNS = ['nebula'] as const
+
 /** 默认核心工具：不确定就留空的分类，工具名写全名 */
 export const Config = z.object({
   /** 总开关：false 时本插件完全不生效（回归原始全量 schema） */
@@ -163,7 +166,7 @@ export const Config = z.object({
    *
    * 与 `tool_permission` 的会话级默认叠加，优先级：禁止 > 允许 > coreTools。
    */
-  defaultAllow: z.array(z.string()).default([...DEFAULT_DEV_TOOL_PATTERNS]),
+  defaultAllow: z.array(z.string()).default([...DEFAULT_DEV_TOOL_PATTERNS, ...DEFAULT_PERSISTENT_TOOL_PATTERNS]),
   defaultDeny: z.array(z.string()).default([]),
   /**
    * 临时打开/禁止是否只作用于**当前一轮**：
@@ -220,7 +223,7 @@ export const Config = z.object({
        * 显式 pin：永不自动卸载（工具名/前缀/分组，写法同 names）。
        * 默认含 dev_*：未调用的开发工具也保留；显式 [] 关闭保护。
        */
-      protect: z.array(z.string()).default([...DEFAULT_DEV_TOOL_PATTERNS]),
+      protect: z.array(z.string()).default([...DEFAULT_DEV_TOOL_PATTERNS, ...DEFAULT_PERSISTENT_TOOL_PATTERNS]),
       /**
        * coreTools 是否永久豁免清理。
        *
@@ -375,7 +378,7 @@ export const Config = z.object({
       enabled: true,
       lookbackTurns: 5,
       dropThreshold: 0.5,
-      protect: [...DEFAULT_DEV_TOOL_PATTERNS],
+      protect: [...DEFAULT_DEV_TOOL_PATTERNS, ...DEFAULT_PERSISTENT_TOOL_PATTERNS],
       protectCore: false,
       coreGrace: 0.5,
       pendingExpiryTurns: 2,
@@ -2090,7 +2093,7 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     }
   } catch { /* 校验失败不阻塞启动 */ }
   const cleanupConfig = config.cleanup
-    ?? { enabled: true, lookbackTurns: 5, dropThreshold: 0.5, protect: [...DEFAULT_DEV_TOOL_PATTERNS], protectCore: false, coreGrace: 0.5, pendingExpiryTurns: 2, expiry: { mode: 'call', stableTurns: 2 } }
+    ?? { enabled: true, lookbackTurns: 5, dropThreshold: 0.5, protect: [...DEFAULT_DEV_TOOL_PATTERNS, ...DEFAULT_PERSISTENT_TOOL_PATTERNS], protectCore: false, coreGrace: 0.5, pendingExpiryTurns: 2, expiry: { mode: 'call', stableTurns: 2 } }
   // 来源先验只读一次（文件是离线预聚合的，运行期零写入）；失败 fail-open=undefined
   let sourcePriorsCache: SourcePriors | undefined
   let priorsLoaded = false

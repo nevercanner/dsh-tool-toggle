@@ -6,7 +6,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { apply, Config, DEFAULT_DEV_TOOL_PATTERNS } from '../lib/index.js'
+import { apply, Config, DEFAULT_DEV_TOOL_PATTERNS, DEFAULT_PERSISTENT_TOOL_PATTERNS } from '../lib/index.js'
 
 const results = []
 const check = (name, ok, extra = '') => results.push({ name, ok: Boolean(ok), extra })
@@ -103,9 +103,9 @@ const listOf = async (host, agent) => {
   const full = Config({})
   const partial = Config({ cleanup: { enabled: true } })
   check('D0a DEFAULT_DEV_TOOL_PATTERNS = [dev_*]', DEFAULT_DEV_TOOL_PATTERNS.length === 1 && DEFAULT_DEV_TOOL_PATTERNS[0] === 'dev_*')
-  check('D0b Config({}) 默认 defaultAllow=[dev_*]', JSON.stringify(full.defaultAllow) === JSON.stringify(['dev_*']), JSON.stringify(full.defaultAllow))
-  check('D0c Config({}) 默认 cleanup.protect=[dev_*]', JSON.stringify(full.cleanup?.protect) === JSON.stringify(['dev_*']), JSON.stringify(full.cleanup?.protect))
-  check('D0d 部分 cleanup 仍填 protect 默认', JSON.stringify(partial.cleanup?.protect) === JSON.stringify(['dev_*']), JSON.stringify(partial.cleanup?.protect))
+  check('D0b Config({}) 默认 defaultAllow=[dev_*, nebula]', JSON.stringify(full.defaultAllow) === JSON.stringify(['dev_*', ...DEFAULT_PERSISTENT_TOOL_PATTERNS]), JSON.stringify(full.defaultAllow))
+  check('D0c Config({}) 默认 cleanup.protect=[dev_*, nebula]', JSON.stringify(full.cleanup?.protect) === JSON.stringify(['dev_*', ...DEFAULT_PERSISTENT_TOOL_PATTERNS]), JSON.stringify(full.cleanup?.protect))
+  check('D0d 部分 cleanup 仍填 protect 默认', JSON.stringify(partial.cleanup?.protect) === JSON.stringify(['dev_*', ...DEFAULT_PERSISTENT_TOOL_PATTERNS]), JSON.stringify(partial.cleanup?.protect))
 }
 
 // D1：raw config 缺字段（直接 apply 的旧调用形态）→ dev_* 初始放行；零调用清理后仍在。
