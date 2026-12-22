@@ -1,3 +1,16 @@
+## 0.10.3
+
+- 星云记忆工具 `nebula`（dsh-memory 注册）加入默认常驻：新增 `DEFAULT_PERSISTENT_TOOL_PATTERNS = ['nebula']`，`defaultAllow` 与 `cleanup.protect` 的默认值都包含它。
+- 病灶：PTC 会话里 `nebula` 属于「会被 cleanup 打分装卸的高频继承工具」，新会话尚未调用时按死 schema 被卸掉，模型反复找工具（tool-hunting 循环）。
+- 改法：`defaultAllow` 让已注册的 `nebula` 在初始请求即进入 allow；`cleanup.protect`（pinned）让它不被普通打分、`source-prior`、`transient-source` 判死。仍可显式 `off` / `defaultDeny`，或把两键设为 `[]` 回到旧行为。
+- README 增补「星云记忆工具默认常驻」小节。
+
+## 0.10.2
+
+- 新增 `DEFAULT_DEV_TOOL_PATTERNS = ['dev_*']`，`defaultAllow` 与 `cleanup.protect` 默认都包含它：开发工具不再因为「新会话还没调用过」被闲置清理卸掉。
+- 工具图提示词同步：默认常驻、仍可显式管理、先查实际注册与 `tool_permission action:"list"`；区分普通宿主层工具与 PTC 程序内绑定工具。
+- 新增 `dev-tools-default` 回归（默认 schema、初始放行、闲置清理仍清普通工具、后注册工具、显式 deny/off/reset、两键 `[]` 回退、source-prior 保护）。
+
 ## 0.10.1
 
 - 修复空 `coreTools` 时 `pickCore` 核心集塌缩：宿主实际提供 `read`/`edit`/`skill`/`todo_write` 但插件内注册表尚未登记分布元数据时，会在 `pickCore` 里把 restrictable 中存在的默认核心工具补登记 core/autopick 角色后再走选择链；不再只剩 SELF_TOOLS，也不再误报“没有可自动放行的基础工具”。

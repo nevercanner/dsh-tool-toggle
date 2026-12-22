@@ -1,6 +1,6 @@
 {
   "name": "dsh-tool-toggle",
-  "version": "0.10.2",
+  "version": "0.10.3",
   "description": "DSH 会话内工具权限开关：默认放行核心工具与 dev_* 开发工具并防止闲置误清理；其余按需开关，隐藏即从 schema 移除省 token",
   "type": "module",
   "main": "./lib/index.js",

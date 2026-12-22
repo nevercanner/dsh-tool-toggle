@@ -36,6 +36,16 @@ v0.2.0 起这层开关有了「每轮默认」语义：可以让某轮**临时**
 
 安装且宿主注册了这些工具时，默认每一轮都会为它们付 schema token；这是为了开发会话不再出现「重启/新会话后 dev 工具自动消失」的取舍。没有注册 `dev_*` 的安装形态不会被注入虚构的工具名。
 
+### 星云记忆工具 `nebula` 默认常驻（0.10.3 起）
+
+`nebula`（由 `dsh-memory` 注册的星云记忆台账）同样是「会被 cleanup 打分装卸的高频继承工具」：新会话里它一次都没被调用过，普通清理会把它当死 schema 写进 `forceDenied` 并从请求工具面移除，模型于是反复找工具（tool-hunting 循环）。
+
+0.10.3 起默认策略是 **`defaultAllow: ["dev_*", "nebula"]` + `cleanup.protect: ["dev_*", "nebula"]`**：
+
+- `defaultAllow` 让已注册的 `nebula` 在初始请求即进入 allow，不需要模型先申请；
+- `cleanup.protect`（pinned）让它不被普通打分、`source-prior`、`transient-source` 三条判死支路卸掉；
+- 仍可显式关闭（`tool_permission action:"off"`、`defaultDeny` / policy deny）；要回到旧行为，把 `defaultAllow` 与 `cleanup.protect` 同时设为 `[]`。
+
 ### 给新会话的提示词（可直接复制）
 
 ```text
@@ -148,7 +158,7 @@ restrict 生效 ≠ visible 压到 2–3。判据（2026-12-10 真实会话实�
 - **真正绕过 restrict 的 own-layer 工具**：前提是宿主把它们注册在 agent 自己的层、不在 `restrictableNames` 里；这类工具天然绕过 restrict，写 `protect` 冗余。**不能把 `ops_*` / `dev_*` 一概归入这类**：例如 dsh-super-injector 注入的 `dev_*` 在真实宿主的可 restrict 工具层里，会被默认放行后按分数清理——0.10.2 起它们靠默认 `defaultAllow` + `cleanup.protect` 常驻（见上文「开发工具默认常驻」），而不是靠「own-layer 自动豁免」。以 `tool_permission action:"list"` 的 `hidden` / `released` 与实际 restrictable 集合为准。
 - **`tool_permission` / `tool_toggle`（SELF_TOOLS）**：永远放行，不需要 protect。
 - **上下文管理工具（`contextTools`，默认 `compress` / `decompress` / `search_context` / `acp_status`）**：压缩链路基础设施，与自工具同级常驻放行，不需要 protect（详见下节）。
-- 真正值得 pin 的是**会被 cleanup 打分装卸的高频继承工具**，如 `nebula`、`plugin_manager`、`edit`、`read`。
+- 真正值得 pin 的是**会被 cleanup 打分装卸的高频继承工具**，如 `plugin_manager`、`edit`、`read`；`nebula` 自 0.10.3 起已默认 pin，无需手写。
 
 ### SELF_TOOLS 是逃生舱：不可被 `off`
 
@@ -178,7 +188,7 @@ coreTools: []                                   # 默认留空=自适应：先�
                                                 # 交集为空时按「基础工具优先」自动补（精确名 read/edit/pwsh/bash/todo_write/skill →
                                                 # 前缀 ops_/dev_/agent_teams_/dsh_bus_/pipeline_/team_task_/file_/fs_），上限 4 个；
                                                 # weather / acp_* / dsh_browser_* 永不入选；挑不到才退回两个自工具 + warn
-defaultAllow: [dev_*]                           # 会话默认允许（模式）；默认放行已注册的 dev_* 开发工具，[] 关闭
+defaultAllow: [dev_*, nebula]                  # 会话默认允许（模式）；默认放行已注册的 dev_* 开发工具与 nebula，[] 关闭
 defaultDeny: []                                 # 会话默认禁止（模式），优先于 allow
 contextTools: [compress, decompress, search_context, acp_status]  # 常驻放行的上下文管理工具（v0.9.1）；[] = 退回按普通工具管理
 turnScoped: true                                # true = 临时开关轮末回收
@@ -192,7 +202,7 @@ cleanup:                                        # 每轮强制清理（阶段二
   enabled: true                                 # 关掉就退回「模型自主开关」
   lookbackTurns: 5                              # 打分的时间衰减窗口（轮）
   dropThreshold: 0.5                            # 低于该分即卸载（0~1）；默认 0.5 才收敛到 ≤5%
-  protect: [dev_*]                              # 永不清理的工具/分组（等价 pin）；默认保护 dev_*（含先验/瞬态判死支路），[] 关闭
+  protect: [dev_*, nebula]                     # 永不清理的工具/分组（等价 pin）；默认保护 dev_* 与 nebula（含先验/瞬态判死支路），[] 关闭
   protectCore: false                            # 默认 false：没在用的 core 也会被清
   coreGrace: 0.5                                # core 的宽松阈值乘子（0.5 = 只需一半分数就留）
   pendingExpiryTurns: 2                         # 未回调用在 chain 里的驻留期（轮）；0 = 永不回收
