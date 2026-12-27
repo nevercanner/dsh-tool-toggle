@@ -1,1 +1,10 @@
-[]
+# dsh-tool-toggle bundle patch
+#
+# 2026-12-28：市场详情页「包含的组件」此前显示「这个插件不包含任何组件」——
+# 因为本文件留空 []，市场页 rows 取自 bundle patch 的 insert。
+# 装配方式：desktop profile 走注入器（registry）动态注入，不走 patch insert，
+# 所以这里补 insert row 不会造成双实例（patch 静态装配与注入器并存才会）。
+- insert:
+    - id: dsh-tool-toggle
+      name: dsh-tool-toggle
+      config: {}

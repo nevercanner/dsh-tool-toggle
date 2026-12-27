@@ -1,3 +1,9 @@
+## 0.10.4
+
+- 修复市场详情页「包含的组件」为空：`cordis.patch.yml` 此前留空 `[]`，市场页 rows 取自 bundle patch 的 insert，详情页因此显示「这个插件不包含任何组件」，看着像没装好。
+- 改法：补 insert row（id: dsh-tool-toggle）。desktop profile 走注入器（registry）动态装配、不走 patch insert，无双实例风险。
+- 验证：`npm test` 全绿（exit 0）。
+
 ## 0.10.3
 
 - 星云记忆工具 `nebula`（dsh-memory 注册）加入默认常驻：新增 `DEFAULT_PERSISTENT_TOOL_PATTERNS = ['nebula']`，`defaultAllow` 与 `cleanup.protect` 的默认值都包含它。
