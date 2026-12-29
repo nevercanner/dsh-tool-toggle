@@ -2,9 +2,18 @@
 // 有哪些工具（分组）、依赖、怎么申请、什么情况下被关闭、人用的常驻插件。
 // 动态现状（本轮开/关）不在图里——那是 tool_permission action:"list" 的活。
 import { renderToolGraph } from '../lib/graph.js'
+import { readFileSync } from 'node:fs'
 
 const results = []
 const check = (name, ok, extra = '') => results.push({ name, ok, extra })
+
+// 宿主 systemPrompt.section 契约要求 order 为有限数；缺 order 会抛 TypeError 并被 load 的 catch 吞掉，
+// 导致工具图段从未进入系统提示词（tool_permission 里的「见系统提示词中的『## 工具图』段」成为空指针）。
+for (const rel of ['../src/index.ts', '../lib/index.js']) {
+  const code = readFileSync(new URL(rel, import.meta.url), 'utf8')
+  const m = code.match(/systemPrompt\?\.section\(\{([\s\S]*?)\}\)/)
+  check(`${rel} 工具图段带有限 order`, !!m && /order:\s*\d+(?:\.\d+)?\b/.test(m[1]))
+}
 
 const base = {
   groups: { rea: ['rea-mcp'], browser: ['dsh_browser_'], subagent: ['subagent', 'send_message'] },

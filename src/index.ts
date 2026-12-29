@@ -2585,8 +2585,9 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
       // 宿主 section API 是具名对象形态（name + text），与 dsh-genui / dsh-tencent-docs 一致；
       // 传裸字符串会被静默跳过——段永远不渲染（v0.5.22 的 bug，v0.5.23 修复）。
       ctx.effect(() => {
-        const unregister = (ctx as unknown as { systemPrompt?: { section: (s: { name: string; text: string }) => () => void } }).systemPrompt?.section({
+        const unregister = (ctx as unknown as { systemPrompt?: { section: (s: { name: string; order: number; text: string }) => () => void } }).systemPrompt?.section({
           name: 'dsh-tool-toggle:tool-graph',
+          order: 40,
           text: sectionWithVersion,
         })
         return () => unregister?.()
