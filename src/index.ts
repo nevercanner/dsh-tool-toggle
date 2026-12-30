@@ -130,8 +130,8 @@ export {
  */
 export const DEFAULT_DEV_TOOL_PATTERNS = ['dev_*'] as const
 
-/** 本机常驻的星云记忆工具（dsh-memory 的 nebula）：默认放行并 pin，避免每轮被 cleanup 判成死 schema 卸掉。可用显式 deny/off 关闭。 */
-export const DEFAULT_PERSISTENT_TOOL_PATTERNS = ['nebula'] as const
+/** 本机常驻模式（defaultAllow + cleanup.protect 共用）：nebula（dsh-memory 星云记忆）、read/edit/todo_write（对话基础读写与待办工具）。默认放行并 pin，避免每轮被 cleanup 判成死 schema 卸掉；仍可被显式 deny/off 关闭。 */
+export const DEFAULT_PERSISTENT_TOOL_PATTERNS = ['nebula', 'read', 'edit', 'todo_write'] as const
 
 /** 默认核心工具：不确定就留空的分类，工具名写全名 */
 export const Config = z.object({
@@ -2241,29 +2241,34 @@ export function apply(ctx: AppContext, config: PluginConfig): void {
     description:
       'Manage which tools are exposed in THIS DSH session, per turn. Tools outside the allow set are removed from the request schema, so hiding them cuts context tokens. `action:"list"` shows visible/hidden tools, the default policy and available groups. `action:"on"`/`"off"` with `names` (exact names or `prefix_`/`prefix*` patterns) or `group` opens/closes tools; `scope:"turn"` (default) applies to the CURRENT turn only and is reclaimed at turn end, `scope:"session"` persists until `reset`. `action:"policy"` sets the standing per-turn defaults with `allow`/`deny` (patterns, deny wins); `action:"reset"` clears all session overrides and turn overrides.',
     parameters: {
-      action: { type: 'string', required: true, enum: ['list', 'on', 'off', 'policy', 'reset'] },
-      names: {
-        type: 'array',
-        items: { type: 'string' },
-        description: 'Exact tool names or patterns (`dsh_browser_`, `agent_teams*`) to open or close.',
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'on', 'off', 'policy', 'reset'], description: 'list | on | off | policy | reset' },
+        names: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Exact tool names or patterns (`dsh_browser_`, `agent_teams*`) to open or close.',
+        },
+        group: { type: 'string', description: 'Bundle name from config.groups.' },
+        scope: {
+          type: 'string',
+          enum: ['turn', 'session'],
+          description: 'turn = only the current round (default), session = until reset.',
+        },
+        allow: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'With action:"policy": standing per-turn allow patterns.',
+        },
+        deny: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'With action:"policy": standing per-turn deny patterns (wins over allow).',
+        },
       },
-      group: { type: 'string', description: 'Bundle name from config.groups.' },
-      scope: {
-        type: 'string',
-        enum: ['turn', 'session'],
-        description: 'turn = only the current round (default), session = until reset.',
-      },
-      allow: {
-        type: 'array',
-        items: { type: 'string' },
-        description: 'With action:"policy": standing per-turn allow patterns.',
-      },
-      deny: {
-        type: 'array',
-        items: { type: 'string' },
-        description: 'With action:"policy": standing per-turn deny patterns (wins over allow).',
-      },
-    },
+      required: ['action'],
+      additionalProperties: false,
+    } as unknown as Record<string, unknown>,
     output: {
       schema: {
         type: 'object',
